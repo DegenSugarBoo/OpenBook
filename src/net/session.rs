@@ -64,9 +64,6 @@ pub(crate) fn apply_depth_update(state: &mut SharedState, update: &WsDepthUpdate
     state
         .metrics
         .on_depth(&state.order_book, update.event_time, now_ms(), tick_size);
-    state
-        .micro_metrics
-        .on_depth_epoch_advance(update.event_time, state.depth_epoch, tick_size);
 
     // Sample one compact heatmap column per DEPTH_COLUMN_INTERVAL_MS.
     let SharedState {
@@ -478,8 +475,6 @@ impl Conn<'_> {
                 depth_history.reset_from_book(order_book, now);
             }
             st.metrics.reset();
-            st.micro_metrics.reset_fill_kill();
-            st.sync_micro_epochs();
             write_conn(&mut st, ConnState::Syncing, "Syncing...".to_string());
         }
         self.sync.on_snapshot(id);
@@ -537,26 +532,17 @@ impl Conn<'_> {
                 let live = self.sync.is_live();
                 {
                     let mut st = lock(self.shared);
-                    let depth_epoch = st.depth_epoch;
-                    let tick_size = st.tick_size;
                     let SharedState {
-                        order_book,
                         trade_history,
                         trade_epoch,
-                        fill_kill_epoch,
-                        cumulative_epoch,
-                        micro_metrics,
                         metrics,
                         ..
                     } = &mut *st;
                     if live {
                         metrics.on_trade(&trade);
-                        micro_metrics.on_trade(&trade, depth_epoch, tick_size, order_book);
                     }
                     trade_history.add_trade(trade);
                     *trade_epoch = trade_epoch.wrapping_add(1);
-                    *fill_kill_epoch = micro_metrics.fill_kill_epoch;
-                    *cumulative_epoch = micro_metrics.cumulative_epoch;
                 }
                 self.wake.data();
             }
@@ -581,13 +567,6 @@ impl Conn<'_> {
                 st.trade_epoch = st.trade_epoch.wrapping_add(1);
             }
             st.metrics.tick(now_ms);
-            let depth_epoch = st.depth_epoch;
-            let tick_size = st.tick_size;
-            st.micro_metrics
-                .flush_fill_kill_if_needed(now_ms, depth_epoch, tick_size);
-            st.micro_metrics.prune_rolling_window(now_ms);
-            st.micro_metrics.sample_cumulative(now_ms);
-            st.sync_micro_epochs();
         }
         self.wake.flush();
     }

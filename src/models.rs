@@ -1,5 +1,4 @@
 use crate::metrics::MetricsEngine;
-use crate::micro::{CumulativeSample, FillKillSample, MicroMetrics};
 use ordered_float::OrderedFloat;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -629,20 +628,13 @@ pub struct SharedState {
     pub depth_epoch: u64,
     pub depth_history_epoch: u64,
     pub trade_epoch: u64,
-    pub fill_kill_epoch: u64,
-    pub cumulative_epoch: u64,
-    pub micro_metrics: MicroMetrics,
     pub metrics: MetricsEngine,
     pub snapshot_trade_epoch: u64,
-    pub snapshot_fill_kill_epoch: u64,
-    pub snapshot_cumulative_epoch: u64,
     pub snapshot_book_epoch: u64,
     pub snapshot_bids: Arc<Vec<(f64, f64)>>,
     pub snapshot_asks: Arc<Vec<(f64, f64)>>,
     pub snapshot_trades: Arc<Vec<(u64, f64, f64, bool)>>,
     pub snapshot_depth_slices: Arc<Vec<Arc<DepthSlice>>>,
-    pub snapshot_fill_kill_series: Arc<Vec<FillKillSample>>,
-    pub snapshot_cumulative_series: Arc<Vec<CumulativeSample>>,
     pub snapshot_depth_slices_epoch: u64,
     /// Legacy flag; true only while `conn == ConnState::Live`.
     pub connected: bool,
@@ -667,20 +659,13 @@ impl SharedState {
             depth_epoch: 0,
             depth_history_epoch: 0,
             trade_epoch: 0,
-            fill_kill_epoch: 0,
-            cumulative_epoch: 0,
-            micro_metrics: MicroMetrics::default(),
             metrics: MetricsEngine::new(),
             snapshot_trade_epoch: u64::MAX,
-            snapshot_fill_kill_epoch: u64::MAX,
-            snapshot_cumulative_epoch: u64::MAX,
             snapshot_book_epoch: u64::MAX,
             snapshot_bids: Arc::new(Vec::new()),
             snapshot_asks: Arc::new(Vec::new()),
             snapshot_trades: Arc::new(Vec::new()),
             snapshot_depth_slices: Arc::new(Vec::new()),
-            snapshot_fill_kill_series: Arc::new(Vec::new()),
-            snapshot_cumulative_series: Arc::new(Vec::new()),
             snapshot_depth_slices_epoch: u64::MAX,
             connected: false,
             status_msg: "Initializing...".to_string(),
@@ -692,11 +677,6 @@ impl SharedState {
             tick_size: 0.1,
             price_decimals: 1,
         }
-    }
-
-    pub fn sync_micro_epochs(&mut self) {
-        self.fill_kill_epoch = self.micro_metrics.fill_kill_epoch;
-        self.cumulative_epoch = self.micro_metrics.cumulative_epoch;
     }
 }
 

@@ -1,5 +1,4 @@
 use super::*;
-use crate::micro::{BurstDirection, FillKillSample, RatioValue};
 use crate::models::{ConnState, OiInfo, WsDepthUpdate};
 use std::sync::atomic::AtomicUsize;
 
@@ -140,35 +139,6 @@ fn depth_epoch_increments_when_depth_update_applied() {
     session::apply_depth_update(&mut state, &update);
 
     assert_eq!(state.depth_epoch, 1);
-}
-
-#[test]
-fn reset_fill_kill_clears_event_and_cumulative_histories() {
-    let mut state = SharedState::new();
-    let sample = FillKillSample {
-        timestamp_ms: 1_000,
-        fill_qty: 2.0,
-        kill_qty: 1.0,
-        pre_resting_walked_qty: 3.0,
-        levels_moved: 1,
-        ratio: RatioValue::Finite(2.0),
-        direction: BurstDirection::Buy,
-        signed_log_ratio: Some(0.3),
-        overfill: true,
-    };
-
-    state
-        .micro_metrics
-        .fill_kill_history
-        .samples
-        .push_back(sample.clone());
-    state.micro_metrics.on_fill_kill_sample(&sample);
-    state.micro_metrics.reset_fill_kill();
-
-    assert!(state.micro_metrics.fill_kill_history.samples.is_empty());
-    assert!(state.micro_metrics.cumulative_history.samples.is_empty());
-    assert_eq!(state.micro_metrics.cum_event_count, 0);
-    assert_eq!(state.micro_metrics.cum_overfill_count, 0);
 }
 
 #[test]

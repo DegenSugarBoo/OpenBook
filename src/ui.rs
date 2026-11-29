@@ -20,7 +20,6 @@ mod tape_view;
 mod flow_view;
 mod stats_bar;
 
-const DEPTH_LEVELS: usize = 15;
 
 const BID_COLOR: egui::Color32 = egui::Color32::from_rgb(0, 200, 80);
 const BID_BRIGHT: egui::Color32 = egui::Color32::from_rgb(50, 255, 100);
@@ -1463,13 +1462,9 @@ pub struct StateSnapshot {
     pub trade_epoch: u64,
     pub spread: f64,
     pub mid_price: f64,
-    pub imbalance: f64,
-    pub tps: f64,
     pub connected: bool,
     pub status_msg: String,
     pub latency_ms: i64,
-    pub book_bid_count: usize,
-    pub book_ask_count: usize,
     pub trades: Arc<Vec<(u64, f64, f64, bool)>>, // (timestamp, price, qty, is_buy)
     pub depth_slices: Arc<Vec<Arc<DepthSlice>>>,
     pub buy_impact: MarketImpact,
@@ -1485,13 +1480,6 @@ pub struct StateSnapshot {
 
 impl SharedState {
     pub fn clone_snapshot(&mut self, impact_notional: f64) -> StateSnapshot {
-        let local_now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-        let now_exchange_ms = (local_now_ms - self.order_book.clock_offset).max(0) as u64;
-        let tps = self.trade_history.rolling_tps(now_exchange_ms, 10_000);
-
         let best_bid = self.order_book.best_bid().map(|(p, _)| p).unwrap_or(0.0);
         let best_ask = self.order_book.best_ask().map(|(p, _)| p).unwrap_or(0.0);
         let mid = (best_bid + best_ask) / 2.0;
@@ -1522,24 +1510,6 @@ impl SharedState {
             self.snapshot_book_epoch = self.depth_epoch;
         }
 
-        let total_bid: f64 = self
-            .snapshot_bids
-            .iter()
-            .take(DEPTH_LEVELS)
-            .map(|(_, q)| *q)
-            .sum();
-        let total_ask: f64 = self
-            .snapshot_asks
-            .iter()
-            .take(DEPTH_LEVELS)
-            .map(|(_, q)| *q)
-            .sum();
-        let imbalance = if total_bid + total_ask > 0.0 {
-            ((total_bid - total_ask) / (total_bid + total_ask)) * 100.0
-        } else {
-            0.0
-        };
-
         if self.snapshot_trade_epoch != self.trade_epoch {
             self.snapshot_trades = Arc::new(
                 self.trade_history
@@ -1566,13 +1536,9 @@ impl SharedState {
             trade_epoch: self.trade_epoch,
             spread,
             mid_price: mid,
-            imbalance,
-            tps,
             connected: self.connected,
             status_msg: self.status_msg.clone(),
             latency_ms: self.latency_ms,
-            book_bid_count: self.order_book.bids.len(),
-            book_ask_count: self.order_book.asks.len(),
             trades: Arc::clone(&self.snapshot_trades),
             depth_slices,
             buy_impact,
