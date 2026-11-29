@@ -286,7 +286,6 @@ pub struct OrderBookApp {
     bin_width_input: String,
     active_symbol: String,
     active_bin_width: f64,
-    ws_running: bool,
     impact_notional_usd: f64,
     impact_notional_input: String,
     impact_side_is_buy: bool,
@@ -419,7 +418,6 @@ impl OrderBookApp {
         // Start WS immediately
         spawn_ws_task(
             default_symbol.clone(),
-            default_bin,
             Arc::clone(&shared),
             Arc::clone(&shutdown_flag),
         );
@@ -441,7 +439,6 @@ impl OrderBookApp {
             bin_width_input: "1".to_string(),
             active_symbol: default_symbol,
             active_bin_width: default_bin,
-            ws_running: true,
             impact_notional_usd: 10_000.0,
             impact_notional_input: "10000".to_string(),
             impact_side_is_buy: true,
@@ -531,11 +528,9 @@ impl OrderBookApp {
 
         spawn_ws_task(
             symbol,
-            bin_width,
             Arc::clone(&self.shared),
             Arc::clone(&self.shutdown_flag),
         );
-        self.ws_running = true;
     }
 
     fn recompute_picker_list(&mut self) {
@@ -726,10 +721,6 @@ impl eframe::App for OrderBookApp {
             };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
         self.perf_stats.set_repaint_target_ms(repaint_ms as f64);
-
-        if let Ok(val) = self.impact_notional_input.trim().parse::<f64>() {
-            self.impact_notional_usd = val.max(0.0);
-        }
 
         let state = {
             let mut shared = self.shared.lock().unwrap();

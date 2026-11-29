@@ -47,14 +47,13 @@ fn main() -> eframe::Result<()> {
 /// Spawns the background tokio runtime that handles WebSocket streaming.
 pub fn spawn_ws_task(
     symbol: String,
-    bucket_size: f64,
     shared: Arc<Mutex<SharedState>>,
     shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
 ) {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
         rt.block_on(async move {
-            ws_loop(symbol, bucket_size, shared, shutdown_flag).await;
+            ws_loop(symbol, shared, shutdown_flag).await;
         });
     });
 }
@@ -318,7 +317,6 @@ fn current_time_ms_u64() -> u64 {
 
 async fn ws_loop(
     symbol: String,
-    _bucket_size: f64,
     shared: Arc<Mutex<SharedState>>,
     shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
 ) {
