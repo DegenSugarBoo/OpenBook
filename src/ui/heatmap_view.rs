@@ -70,6 +70,7 @@ pub(super) struct HeatmapView {
     show_bubbles: bool,
     show_profile: bool,
     show_bbo: bool,
+    show_impact: bool,
     profile: Vec<(f32, f32)>,
     profile_target: Vec<(f32, f32)>,
     profile_max: f32,
@@ -107,6 +108,7 @@ impl HeatmapView {
             show_bubbles: true,
             show_profile: true,
             show_bbo: true,
+            show_impact: true,
             profile: Vec::new(),
             profile_target: Vec::new(),
             profile_max: 0.0,
@@ -418,6 +420,31 @@ impl HeatmapView {
         if resp.double_clicked() {
             self.go_live(state);
         }
+        // Keyboard shortcuts while the pointer is over the heatmap and no text
+        // field has focus.
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
+        if !typing && ui.rect_contains_pointer(outer) {
+            let keys = ui.input(|i| {
+                use egui::Key;
+                [Key::L, Key::T, Key::B, Key::I, Key::K, Key::Equals, Key::Minus, Key::OpenBracket, Key::CloseBracket]
+                    .map(|k| i.key_pressed(k))
+            });
+            let [live, trades, bbo, impact, book, zoom_in, zoom_out, softer, harder] = keys;
+            if live {
+                self.go_live(state);
+            }
+            self.show_bubbles ^= trades;
+            self.show_bbo ^= bbo;
+            self.show_impact ^= impact;
+            self.show_profile ^= book;
+            if zoom_in || zoom_out {
+                self.zoom_time(if zoom_in { 56.0 } else { -56.0 }, None, span_ms); // ~1.25x per press
+            }
+            if softer || harder {
+                let c = (self.contrast.log2() + if harder { 0.25 } else { -0.25 }).clamp(-1.5, 1.5);
+                self.contrast = 2f32.powf(c);
+            }
+        }
         if space && (resp.hovered() || ui.rect_contains_pointer(plot)) {
             if self.is_live() {
                 self.target.offset_ms = 1.0;
@@ -432,6 +459,9 @@ impl HeatmapView {
         painter.rect_filled(x_axis, 0.0, PANEL);
         draw_price_axis(&painter, y_axis, &map, price_step, state.price_decimals);
         draw_time_axis(&painter, x_axis, &map, time_step);
+        if self.show_impact {
+            draw_impact(&painter, y_axis, &map, state);
+        }
         if let Some(p) = last_price {
             let y = map.y(p);
             if (plot.top()..=plot.bottom()).contains(&y) {
@@ -479,6 +509,8 @@ impl HeatmapView {
             ui.separator();
             ui.toggle_value(&mut self.show_bubbles, "Trades");
             ui.toggle_value(&mut self.show_bbo, "BBO");
+            ui.toggle_value(&mut self.show_impact, "Impact")
+                .on_hover_text("Mark on the price axis where a market order of the Market Impact size would fill");
             ui.toggle_value(&mut self.show_profile, "Book");
             ui.separator();
             let (lo, hi) = self.ring.scale();
@@ -486,7 +518,8 @@ impl HeatmapView {
             ui.label("ⓘ").on_hover_text(
                 "Wheel: time zoom · ⌘/⇧+Wheel or wheel on price axis: price zoom\n\
                  Drag: pan · Drag axes: stretch · Double-click: back to live\n\
-                 Space: pause / resume",
+                 Space: pause / resume · L: live · = / −: time zoom · [ / ]: contrast\n\
+                 T: trades · B: BBO · I: impact · K: book profile",
             );
         });
     }
@@ -871,6 +904,38 @@ fn draw_bbo(painter: &egui::Painter, map: &Mapping, state: &StateSnapshot, now: 
     }
     painter.add(egui::Shape::line(bid_pts, Stroke::new(1.2_f32, BID_LINE.gamma_multiply(0.85))));
     painter.add(egui::Shape::line(ask_pts, Stroke::new(1.2_f32, ASK_LINE.gamma_multiply(0.85))));
+}
+
+/// Market impact on the price axis: for each side, a bar from the touch to the
+/// worst fill of a market order of the configured size, with a tick at the
+/// average fill. Long bars mean thin books.
+fn draw_impact(painter: &egui::Painter, axis: Rect, map: &Mapping, state: &StateSnapshot) {
+    const BUY: Color32 = Color32::from_rgb(52, 211, 153);
+    const SELL: Color32 = Color32::from_rgb(251, 113, 133);
+    let sides = [
+        (&state.buy_impact, state.asks.first().map(|l| l.0), BUY, 0.0_f32),
+        (&state.sell_impact, state.bids.first().map(|l| l.0), SELL, 5.0_f32),
+    ];
+    for (imp, touch, color, dx) in sides {
+        let Some(touch) = touch else { continue };
+        if imp.total_qty_filled <= 0.0 {
+            continue;
+        }
+        let x = axis.left() + 2.0 + dx;
+        let (y0, y1) = (map.y(touch), map.y(imp.worst_fill_price));
+        let (top, bot) = (y0.min(y1).max(axis.top()), y0.max(y1).min(axis.bottom()));
+        if top < bot {
+            painter.line_segment([pos2(x, top), pos2(x, bot)], Stroke::new(3.0, color.gamma_multiply(0.55)));
+        }
+        let ya = map.y(imp.avg_fill_price);
+        if (axis.top()..=axis.bottom()).contains(&ya) {
+            painter.line_segment([pos2(x - 2.0, ya), pos2(x + 7.0, ya)], Stroke::new(1.5, color));
+        }
+        if !imp.fully_filled && (axis.top()..=axis.bottom()).contains(&y1) {
+            // The visible book ran out before the order was filled.
+            painter.circle_filled(pos2(x, y1), 2.5, Color32::from_rgb(251, 191, 36));
+        }
+    }
 }
 
 fn draw_price_axis(painter: &egui::Painter, axis: Rect, map: &Mapping, step: f64, decimals: usize) {
