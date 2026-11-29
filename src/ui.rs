@@ -2392,7 +2392,7 @@ impl OrderBookApp {
             let y = plot.top() + (i as f32 / 3.0) * plot.height();
             painter.line_segment(
                 [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(32, 36, 44)),
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(32, 36, 44)),
             );
         }
 
@@ -2445,13 +2445,13 @@ impl OrderBookApp {
         if fill_points.len() >= 2 {
             painter.add(egui::Shape::line(
                 fill_points,
-                egui::Stroke::new(1.8, CYAN_COLOR),
+                egui::Stroke::new(1.8_f32, CYAN_COLOR),
             ));
         }
         if kill_points.len() >= 2 {
             painter.add(egui::Shape::line(
                 kill_points,
-                egui::Stroke::new(1.8, AMBER_COLOR),
+                egui::Stroke::new(1.8_f32, AMBER_COLOR),
             ));
         }
 
@@ -2487,7 +2487,7 @@ impl OrderBookApp {
             if x >= plot.left() && x <= plot.right() {
                 painter.line_segment(
                     [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 130, 150)),
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 130, 150)),
                 );
             }
         }
@@ -2532,9 +2532,9 @@ impl OrderBookApp {
             let frac = (y_level as f64 + EVENT_LOG_RANGE) / (2.0 * EVENT_LOG_RANGE);
             let y = plot.bottom() - frac as f32 * plot.height();
             let stroke = if y_level == 0 {
-                egui::Stroke::new(1.2, egui::Color32::from_rgb(70, 90, 120))
+                egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(70, 90, 120))
             } else {
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(32, 36, 44))
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(32, 36, 44))
             };
             painter.line_segment(
                 [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
@@ -2631,7 +2631,7 @@ impl OrderBookApp {
                 };
                 painter.circle_filled(point, radius, side_color.linear_multiply(0.9));
                 if self.fill_kill_highlight_overfill && sample.overfill {
-                    painter.circle_stroke(point, radius + 1.4, egui::Stroke::new(1.0, AMBER_COLOR));
+                    painter.circle_stroke(point, radius + 1.4_f32, egui::Stroke::new(1.0_f32, AMBER_COLOR));
                 }
             }
         }
@@ -2678,7 +2678,7 @@ impl OrderBookApp {
                         egui::pos2(x, plot.top() - 16.0),
                         egui::pos2(x, plot.bottom()),
                     ],
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 130, 150)),
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 130, 150)),
                 );
             }
         }
@@ -3027,7 +3027,7 @@ impl OrderBookApp {
                         let pointer_color = egui::Color32::from_rgb(255, 200, 50);
                         ui.painter().line_segment(
                             [egui::pos2(px, py), egui::pos2(rect.right(), py)],
-                            egui::Stroke::new(1.5, pointer_color),
+                            egui::Stroke::new(1.5_f32, pointer_color),
                         );
                     }
                 }
@@ -3296,7 +3296,7 @@ impl OrderBookApp {
                                 egui::pos2(axis_rect.left(), y),
                                 egui::pos2(axis_rect.left() + 6.0, y),
                             ],
-                            egui::Stroke::new(1.5, badge_color),
+                            egui::Stroke::new(1.5_f32, badge_color),
                         );
 
                         // Price badge
