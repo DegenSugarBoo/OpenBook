@@ -18,6 +18,7 @@ mod heatmap_view;
 mod ladder_view;
 mod tape_view;
 mod flow_view;
+mod frame_probe;
 mod stats_bar;
 
 
@@ -53,6 +54,10 @@ struct PickerRow {
 /// Aggregate book levels into ladder buckets using integer tick indexes.
 /// Bids round down and asks round up to the bucket, so the ladder never looks crossed.
 /// Returns at most `max_rows` rows, best price first (bids descending, asks ascending).
+///
+/// Levels normally arrive best-first (the snapshot order), which lets this stop
+/// after `max_rows` buckets instead of walking the whole book. Unsorted input
+/// falls back to a full sort-and-merge.
 fn aggregate_ladder(
     levels: &[(f64, f64)],
     bucket_size: f64,
@@ -64,17 +69,49 @@ fn aggregate_ladder(
         return Vec::new();
     }
     let bucket_ticks = ((bucket_size / tick_size).round() as i64).max(1);
-    let mut buckets: BTreeMap<i64, f64> = BTreeMap::new();
-    for &(price, qty) in levels {
+    let bucket_of = |price: f64| {
         let tick_idx = (price / tick_size).round() as i64;
-        let bucket_idx = if round_up {
+        if round_up {
             -(-tick_idx).div_euclid(bucket_ticks)
         } else {
             tick_idx.div_euclid(bucket_ticks)
-        };
-        *buckets.entry(bucket_idx).or_insert(0.0) += qty;
+        }
+    };
+    let to_price = |idx: i64| (idx * bucket_ticks) as f64 * tick_size;
+    // Best-first means asks ascend and bids descend.
+    let in_order = |prev: i64, next: i64| if round_up { next >= prev } else { next <= prev };
+
+    let mut rows: Vec<(i64, f64)> = Vec::with_capacity(max_rows.min(levels.len()));
+    for &(price, qty) in levels {
+        let idx = bucket_of(price);
+        match rows.last_mut() {
+            Some(last) if last.0 == idx => last.1 += qty,
+            Some(last) if !in_order(last.0, idx) => {
+                return aggregate_ladder_unsorted(levels, &bucket_of, &to_price, round_up, max_rows)
+            }
+            _ => {
+                if rows.len() == max_rows {
+                    break;
+                }
+                rows.push((idx, qty));
+            }
+        }
     }
-    let to_row = |(&idx, &qty): (&i64, &f64)| ((idx * bucket_ticks) as f64 * tick_size, qty);
+    rows.into_iter().map(|(i, q)| (to_price(i), q)).collect()
+}
+
+fn aggregate_ladder_unsorted(
+    levels: &[(f64, f64)],
+    bucket_of: &dyn Fn(f64) -> i64,
+    to_price: &dyn Fn(i64) -> f64,
+    round_up: bool,
+    max_rows: usize,
+) -> Vec<(f64, f64)> {
+    let mut buckets: BTreeMap<i64, f64> = BTreeMap::new();
+    for &(price, qty) in levels {
+        *buckets.entry(bucket_of(price)).or_insert(0.0) += qty;
+    }
+    let to_row = |(&idx, &qty): (&i64, &f64)| (to_price(idx), qty);
     if round_up {
         buckets.iter().take(max_rows).map(to_row).collect()
     } else {
@@ -163,6 +200,7 @@ pub struct OrderBookApp {
     flow_view: flow_view::FlowView,
     ladder_view: ladder_view::LadderView,
     tape_view: tape_view::TapeView,
+    frame_probe: Option<frame_probe::FrameProbe>,
     // Heatmap state
     last_interaction_time: Instant,
     /// Repaint-on-data hook handed to the network tasks.
@@ -334,6 +372,7 @@ impl OrderBookApp {
             flow_view: flow_view::FlowView::new(),
             ladder_view: ladder_view::LadderView::new(),
             tape_view: tape_view::TapeView::new(),
+            frame_probe: frame_probe::FrameProbe::from_env(),
             last_interaction_time: Instant::now(),
             on_data: None,
         }
@@ -551,6 +590,9 @@ impl eframe::App for OrderBookApp {
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Some(probe) = self.frame_probe.as_mut() {
+            probe.on_frame(frame.info().cpu_usage);
+        }
         let ctx = &root_ui.ctx().clone();
 
         let repaint_ms =

@@ -98,3 +98,21 @@ fn clone_snapshot_reuses_depth_slices_until_epoch_changes() {
     ));
 }
 
+
+#[test]
+fn ladder_sorted_fast_path_matches_unsorted_fallback() {
+    // Best-first bids (descending) and a shuffled copy must aggregate the same.
+    let sorted: Vec<(f64, f64)> = (0..400).map(|i| (1000.0 - i as f64 * 0.1, 1.0 + i as f64)).collect();
+    let mut shuffled = sorted.clone();
+    shuffled.reverse();
+    shuffled.swap(3, 250);
+    for bucket in [0.1, 0.5, 1.0, 2.5] {
+        let a = aggregate_ladder(&sorted, bucket, 0.1, false, 12);
+        let b = aggregate_ladder(&shuffled, bucket, 0.1, false, 12);
+        assert_eq!(a.len(), 12);
+        for (x, y) in a.iter().zip(&b) {
+            assert_close(x.0, y.0);
+            assert_close(x.1, y.1);
+        }
+    }
+}

@@ -1,0 +1,69 @@
+//! Opt-in frame timing: `OPENBOOK_FRAME_STATS=1` prints one line every 10 s.
+//!
+//! `cpu` is eframe's own measure of the previous frame (UI code, layout,
+//! tessellation and the paint call; not time the GPU spends drawing).
+//! `interval` is the time between frames, which shows dropped frames.
+
+use std::time::{Duration, Instant};
+
+const REPORT_EVERY: Duration = Duration::from_secs(10);
+
+pub(super) struct FrameProbe {
+    cpu_ms: Vec<f32>,
+    interval_ms: Vec<f32>,
+    last_frame: Option<Instant>,
+    last_report: Instant,
+}
+
+impl FrameProbe {
+    pub fn from_env() -> Option<Self> {
+        std::env::var_os("OPENBOOK_FRAME_STATS").map(|_| Self {
+            cpu_ms: Vec::with_capacity(1024),
+            interval_ms: Vec::with_capacity(1024),
+            last_frame: None,
+            last_report: Instant::now(),
+        })
+    }
+
+    pub fn on_frame(&mut self, prev_cpu_s: Option<f32>) {
+        let now = Instant::now();
+        if let Some(cpu) = prev_cpu_s {
+            self.cpu_ms.push(cpu * 1e3);
+        }
+        if let Some(last) = self.last_frame {
+            self.interval_ms.push(now.duration_since(last).as_secs_f32() * 1e3);
+        }
+        self.last_frame = Some(now);
+        if now.duration_since(self.last_report) >= REPORT_EVERY && !self.cpu_ms.is_empty() {
+            let secs = now.duration_since(self.last_report).as_secs_f32();
+            let frames = self.interval_ms.len();
+            let cpu = summary(&mut self.cpu_ms);
+            let iv = summary(&mut self.interval_ms);
+            eprintln!(
+                "frame-stats fps={:.1} cpu_ms p50={:.2} p95={:.2} p99={:.2} max={:.2} \
+                 interval_ms p50={:.2} p99={:.2} max={:.2} frames={frames}",
+                frames as f32 / secs,
+                cpu[0],
+                cpu[1],
+                cpu[2],
+                cpu[3],
+                iv[0],
+                iv[2],
+                iv[3],
+            );
+            self.cpu_ms.clear();
+            self.interval_ms.clear();
+            self.last_report = now;
+        }
+    }
+}
+
+/// [p50, p95, p99, max]; sorts in place.
+pub(super) fn summary(v: &mut [f32]) -> [f32; 4] {
+    if v.is_empty() {
+        return [0.0; 4];
+    }
+    v.sort_unstable_by(|a, b| a.total_cmp(b));
+    let at = |q: f32| v[((v.len() - 1) as f32 * q).round() as usize];
+    [at(0.5), at(0.95), at(0.99), v[v.len() - 1]]
+}
