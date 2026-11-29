@@ -1,4 +1,4 @@
-use super::{build_tape_rows, format_hms_millis, OrderBookApp};
+use super::{build_tape_rows, format_hms_millis, format_window_label, OrderBookApp};
 use crate::models::{DepthSlice, SharedState};
 use eframe::egui;
 use ordered_float::OrderedFloat;
@@ -8,6 +8,17 @@ fn assert_close(actual: f64, expected: f64) {
     assert!(
         (actual - expected).abs() <= 1e-9,
         "expected {expected}, got {actual}"
+    );
+}
+
+#[test]
+fn window_label_is_derived_from_rolling_window() {
+    assert_eq!(format_window_label(180_000), "3m");
+    assert_eq!(format_window_label(300_000), "5m");
+    assert_eq!(format_window_label(90_000), "90s");
+    assert_eq!(
+        super::rolling_window_label(),
+        format_window_label(crate::micro::ROLLING_WINDOW_MS)
     );
 }
 

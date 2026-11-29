@@ -203,6 +203,20 @@ struct TapeRow {
     notional_usd: f64,
 }
 
+/// Human label for the rolling window ("3m", "90s"), derived from `ROLLING_WINDOW_MS`.
+fn format_window_label(window_ms: u64) -> String {
+    let secs = window_ms / 1000;
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}s", secs)
+    }
+}
+
+fn rolling_window_label() -> String {
+    format_window_label(ROLLING_WINDOW_MS)
+}
+
 fn format_price(value: f64, decimals: usize) -> String {
     format!("{:.*}", decimals, value)
 }
@@ -2121,23 +2135,23 @@ impl OrderBookApp {
 
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                egui::RichText::new(format!("5m Fill {:.3}", kpis.cum_fill_qty))
+                egui::RichText::new(format!("{} Fill {:.3}", rolling_window_label(), kpis.cum_fill_qty))
                     .color(CYAN_COLOR)
                     .small(),
             );
             ui.label(
-                egui::RichText::new(format!("5m Kill {:.3}", kpis.cum_kill_qty))
+                egui::RichText::new(format!("{} Kill {:.3}", rolling_window_label(), kpis.cum_kill_qty))
                     .color(AMBER_COLOR)
                     .small(),
             );
             ui.label(
-                egui::RichText::new(format!("5m F:K {}", ratio_text))
+                egui::RichText::new(format!("{} F:K {}", rolling_window_label(), ratio_text))
                     .color(ratio_color)
                     .small()
                     .strong(),
             );
             ui.label(
-                egui::RichText::new(format!("5m Net {:.3}", kpis.cum_net_qty))
+                egui::RichText::new(format!("{} Net {:.3}", rolling_window_label(), kpis.cum_net_qty))
                     .color(net_color)
                     .small(),
             );
@@ -2344,7 +2358,7 @@ impl OrderBookApp {
         painter.text(
             egui::pos2(rect.left() + 8.0, rect.top() + 6.0),
             egui::Align2::LEFT_TOP,
-            "Rolling 5m",
+            format!("Rolling {}", rolling_window_label()),
             egui::FontId::proportional(10.0),
             egui::Color32::GRAY,
         );
@@ -2365,7 +2379,7 @@ impl OrderBookApp {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Collecting 5m series...",
+                format!("Collecting {} series...", rolling_window_label()),
                 egui::FontId::proportional(11.0),
                 DIM_GRAY,
             );
@@ -2405,7 +2419,7 @@ impl OrderBookApp {
         painter.text(
             egui::pos2(plot.left(), plot.bottom() + 3.0),
             egui::Align2::LEFT_TOP,
-            "5m ago",
+            format!("{} ago", rolling_window_label()),
             egui::FontId::proportional(9.0),
             DIM_GRAY,
         );
@@ -2549,7 +2563,7 @@ impl OrderBookApp {
         painter.text(
             egui::pos2(plot.left(), plot.bottom() + 3.0),
             egui::Align2::LEFT_TOP,
-            "5m ago",
+            format!("{} ago", rolling_window_label()),
             egui::FontId::proportional(9.0),
             DIM_GRAY,
         );
