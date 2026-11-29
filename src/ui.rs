@@ -493,7 +493,7 @@ impl OrderBookApp {
             heatmap_grid_rows: 0,
             desync_reconnect_deadline: None,
             last_interaction_time: Instant::now(),
-            show_perf_overlay: true,
+            show_perf_overlay: false,
             perf_stats: PerfStats::new(),
         }
     }
