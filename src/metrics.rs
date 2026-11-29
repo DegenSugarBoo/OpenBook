@@ -280,12 +280,22 @@ impl OfiWindow {
     }
 }
 
+#[derive(Clone)]
+struct SeriesCache {
+    key: (u64, u64),
+    cvd: Arc<Vec<CvdPoint>>,
+    sweeps: Arc<Vec<SweepSample>>,
+    liquidations: Arc<Vec<LiqEvent>>,
+}
+
 pub struct MetricsEngine {
     /// Sweep (replacement for Fill:Kill) analysis; fed by this engine.
     pub sweeps: SweepEngine,
     latest_ts: u64,
     first_ts: Option<u64>,
     series_epoch: u64,
+    /// Series Arcs handed out by the last `snapshot`, reused until a series changes.
+    series_cache: std::cell::RefCell<Option<SeriesCache>>,
 
     touch: TouchStats,
     bands: [BandDepth; 3],
@@ -329,6 +339,7 @@ impl MetricsEngine {
             latest_ts: 0,
             first_ts: None,
             series_epoch: 0,
+            series_cache: std::cell::RefCell::new(None),
             touch: TouchStats::default(),
             bands: [BandDepth::default(); 3],
             prev_touch: None,
@@ -707,15 +718,33 @@ impl MetricsEngine {
 
     /// Build the per-frame view. Cost: O(<=1000) buckets + copies of the series.
     pub fn snapshot(&self) -> MetricsSnapshot {
-        let sweep_cut = self.latest_ts.saturating_sub(crate::micro::SWEEP_WINDOW_MS);
-        let samples = self.sweeps.samples();
-        let skip = samples.len().saturating_sub(SNAPSHOT_SWEEPS_MAX);
-        let sweeps: Vec<SweepSample> = samples
-            .iter()
-            .skip(skip)
-            .filter(|s| s.ts_ms >= sweep_cut)
-            .copied()
-            .collect();
+        let key = (self.series_epoch, self.sweeps.epoch);
+        let cached = self
+            .series_cache
+            .borrow()
+            .as_ref()
+            .filter(|c| c.key == key)
+            .cloned();
+        let series = cached.unwrap_or_else(|| {
+            let sweep_cut = self.latest_ts.saturating_sub(crate::micro::SWEEP_WINDOW_MS);
+            let samples = self.sweeps.samples();
+            let skip = samples.len().saturating_sub(SNAPSHOT_SWEEPS_MAX);
+            let fresh = SeriesCache {
+                key,
+                cvd: Arc::new(self.cvd_series.iter().copied().collect()),
+                sweeps: Arc::new(
+                    samples
+                        .iter()
+                        .skip(skip)
+                        .filter(|s| s.ts_ms >= sweep_cut)
+                        .copied()
+                        .collect(),
+                ),
+                liquidations: Arc::new(self.liq_recent.iter().copied().collect()),
+            };
+            *self.series_cache.borrow_mut() = Some(fresh.clone());
+            fresh
+        });
         MetricsSnapshot {
             now_ms: self.latest_ts,
             touch: self.touch,
@@ -728,9 +757,9 @@ impl MetricsEngine {
             liq: self.liq_stats(),
             latency: self.lat_stats,
             sweep_agg: self.sweeps.agg(),
-            cvd_series: Arc::new(self.cvd_series.iter().copied().collect()),
-            sweeps: Arc::new(sweeps),
-            liquidations: Arc::new(self.liq_recent.iter().copied().collect()),
+            cvd_series: series.cvd,
+            sweeps: series.sweeps,
+            liquidations: series.liquidations,
             series_epoch: self.series_epoch.wrapping_add(self.sweeps.epoch),
         }
     }

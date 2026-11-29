@@ -1,4 +1,4 @@
-use super::{aggregate_ladder, build_tape_rows, format_hms_millis, format_window_label};
+use super::{aggregate_ladder, build_tape_rows, format_hms_millis};
 use crate::models::SharedState;
 use ordered_float::OrderedFloat;
 use std::sync::Arc;
@@ -52,17 +52,6 @@ fn ladder_bucketing_is_float_safe() {
     let asks = aggregate_ladder(&[(1.0, 1.0), (2.0, 1.0), (3.0, 1.0)], 1.0, 1.0, true, 2);
     assert_eq!(asks.len(), 2);
     assert_close(asks[0].0, 1.0);
-}
-
-#[test]
-fn window_label_is_derived_from_rolling_window() {
-    assert_eq!(format_window_label(180_000), "3m");
-    assert_eq!(format_window_label(300_000), "5m");
-    assert_eq!(format_window_label(90_000), "90s");
-    assert_eq!(
-        super::rolling_window_label(),
-        format_window_label(crate::micro::ROLLING_WINDOW_MS)
-    );
 }
 
 #[test]

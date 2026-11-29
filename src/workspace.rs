@@ -33,7 +33,7 @@ impl PaneKind {
             Self::Heatmap => "Heatmap",
             Self::OrderBook => "Order Book",
             Self::MarketImpact => "Market Impact",
-            Self::FillKill => "Fill:Kill",
+            Self::FillKill => "Flow",
             Self::TradesTape => "Trades Tape",
         }
     }

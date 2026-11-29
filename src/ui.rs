@@ -1,6 +1,3 @@
-use crate::micro::{
-    BurstDirection, CumulativeSample, FillKillKpis, FillKillSample, RatioValue, ROLLING_WINDOW_MS,
-};
 use crate::models::{
     DepthSlice, MarketImpact, PickerSharedState, PickerStatus, SharedState, HISTORY_MAX_AGE_MS,
 };
@@ -18,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod heatmap_view;
+mod flow_view;
+mod stats_bar;
 
 const DEPTH_LEVELS: usize = 15;
 
@@ -28,9 +27,6 @@ const ASK_COLOR: egui::Color32 = egui::Color32::from_rgb(220, 50, 50);
 const ASK_BRIGHT: egui::Color32 = egui::Color32::from_rgb(255, 80, 80);
 const ASK_DIM: egui::Color32 = egui::Color32::from_rgb(120, 0, 0);
 const AMBER_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 180, 70);
-const CYAN_COLOR: egui::Color32 = egui::Color32::from_rgb(0, 200, 255);
-const DIM_GRAY: egui::Color32 = egui::Color32::from_rgb(110, 110, 110);
-const EVENT_LOG_RANGE: f64 = 3.0;
 const TAPE_ROW_CAP_MIN: usize = 20;
 const TAPE_ROW_CAP_MAX: usize = 300;
 const PICKER_MAX_ROWS: usize = 8;
@@ -38,13 +34,6 @@ const REPAINT_MS_IDLE: u64 = 66;
 const REPAINT_MS_ACTIVE: u64 = 16;
 const INTERACTION_DECAY_MS: u64 = 200;
 /// Converts axis drag pixels into the wheel-delta units `wheel_zoom_factor` expects.
-
-struct FillKillTimeDomain<'a> {
-    start_ms: u64,
-    end_ms: u64,
-    cumulative: &'a [CumulativeSample],
-    events: &'a [FillKillSample],
-}
 
 // Temporary perf instrumentation for FPS/rebuild benchmarking.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,20 +60,6 @@ struct TapeRow {
     price: f64,
     qty: f64,
     notional_usd: f64,
-}
-
-/// Human label for the rolling window ("3m", "90s"), derived from `ROLLING_WINDOW_MS`.
-fn format_window_label(window_ms: u64) -> String {
-    let secs = window_ms / 1000;
-    if secs >= 60 && secs.is_multiple_of(60) {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{}s", secs)
-    }
-}
-
-fn rolling_window_label() -> String {
-    format_window_label(ROLLING_WINDOW_MS)
 }
 
 /// Aggregate book levels into ladder buckets using integer tick indexes.
@@ -222,10 +197,9 @@ pub struct OrderBookApp {
     tape_min_notional_usd: f64,
     tape_min_notional_input: String,
     tape_row_cap: usize,
-    fill_kill_show_infinity: bool,
-    fill_kill_highlight_overfill: bool,
-    fill_kill_hover_ts: Option<f64>,
     heatmap_view: heatmap_view::HeatmapView,
+    stats_bar: stats_bar::StatsBar,
+    flow_view: flow_view::FlowView,
     // Heatmap state
     desync_reconnect_deadline: Option<Instant>,
     last_interaction_time: Instant,
@@ -387,10 +361,9 @@ impl OrderBookApp {
             tape_min_notional_usd: 10_000.0,
             tape_min_notional_input: "10000".to_string(),
             tape_row_cap: 120,
-            fill_kill_show_infinity: true,
-            fill_kill_highlight_overfill: true,
-            fill_kill_hover_ts: None,
             heatmap_view: heatmap_view::HeatmapView::new(),
+            stats_bar: stats_bar::StatsBar::new(),
+            flow_view: flow_view::FlowView::new(),
             desync_reconnect_deadline: None,
             last_interaction_time: Instant::now(),
         }
@@ -423,7 +396,6 @@ impl OrderBookApp {
 
         // Reset heatmap state
         self.heatmap_view.reset();
-        self.fill_kill_hover_ts = None;
         self.desync_reconnect_deadline = None;
 
         spawn_ws_task(
@@ -782,7 +754,7 @@ impl eframe::App for OrderBookApp {
                         (PaneKind::Heatmap, "Heatmap"),
                         (PaneKind::OrderBook, "Book"),
                         (PaneKind::MarketImpact, "Impact"),
-                        (PaneKind::FillKill, "F:K"),
+                        (PaneKind::FillKill, "Flow"),
                         (PaneKind::TradesTape, "Tape"),
                     ] {
                         ui.push_id(pane.id_str(), |ui| {
@@ -1327,60 +1299,11 @@ impl eframe::App for OrderBookApp {
 
         // Stats bar
         egui::Panel::top("stats_bar").show(root_ui, |ui| {
-            let spread = state.spread;
-            let mid = state.mid_price;
-            let spread_pct = if mid > 0.0 {
-                (spread / mid) * 100.0
-            } else {
-                0.0
-            };
-
-            let imbalance = state.imbalance;
-            let imb_color = if imbalance > 0.0 {
-                BID_COLOR
-            } else if imbalance < 0.0 {
-                ASK_COLOR
-            } else {
-                egui::Color32::GRAY
-            };
-
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Mid:").color(egui::Color32::GRAY));
-                ui.label(
-                    egui::RichText::new(format_price(mid, state.price_decimals))
-                        .color(egui::Color32::WHITE)
-                        .strong(),
-                );
-                ui.separator();
-                ui.label(egui::RichText::new("Spread:").color(egui::Color32::GRAY));
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} ({:.4}%)",
-                        format_price(spread, state.price_decimals),
-                        spread_pct
-                    ))
-                    .color(egui::Color32::from_rgb(200, 100, 255)),
-                );
-                ui.separator();
-                ui.label(egui::RichText::new("Imbalance:").color(egui::Color32::GRAY));
-                let imb_str = if imbalance > 0.0 {
-                    format!("+{:.1}%", imbalance)
-                } else {
-                    format!("{:.1}%", imbalance)
-                };
-                ui.label(egui::RichText::new(imb_str).color(imb_color));
-                ui.separator();
-                ui.label(egui::RichText::new("TPS:").color(egui::Color32::GRAY));
-                ui.label(
-                    egui::RichText::new(format!("{:.1}/s", state.tps))
-                        .color(egui::Color32::from_rgb(100, 180, 255)),
-                );
-                ui.separator();
-                ui.label(egui::RichText::new("Bids:").color(egui::Color32::GRAY));
-                ui.label(egui::RichText::new(format!("{}", state.book_bid_count)).color(BID_COLOR));
-                ui.label(egui::RichText::new("Asks:").color(egui::Color32::GRAY));
-                ui.label(egui::RichText::new(format!("{}", state.book_ask_count)).color(ASK_COLOR));
-            });
+            ui.add_space(3.0);
+            if self.stats_bar.show(ui, &state) {
+                ui.ctx().request_repaint();
+            }
+            ui.add_space(3.0);
         });
 
         let mut dock_tree = std::mem::replace(
@@ -1422,6 +1345,12 @@ impl OrderBookApp {
             // Live scroll and view animations run at display refresh rate.
             ui.ctx().request_repaint();
         }
+    }
+
+    fn render_fill_kill_pane_body(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) {
+        ui.set_min_size(egui::vec2(48.0, 48.0));
+        ui.add_space(2.0);
+        self.flow_view.show(ui, state);
     }
 
     fn render_order_book_pane_body(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) {
@@ -1741,32 +1670,6 @@ impl OrderBookApp {
                 row("Status:", status.0, status.1);
             });
     }
-
-    fn render_fill_kill_pane_body(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) {
-        ui.set_min_size(egui::vec2(48.0, 48.0));
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.fill_kill_show_infinity, "Show Infinity");
-            ui.checkbox(&mut self.fill_kill_highlight_overfill, "Highlight Overfill");
-        });
-
-        self.render_fill_kill_kpis(ui, &state.fill_kill_kpis);
-        ui.add_space(6.0);
-        let domain = self.compute_shared_time_domain(
-            state.cumulative_series.as_slice(),
-            state.fill_kill_series.as_slice(),
-        );
-
-        let top_h = (ui.available_height() * 0.48).max(96.0);
-        let top_hovered = self.render_fill_kill_cumulative_chart(ui, &domain, top_h);
-        ui.add_space(6.0);
-        let bottom_hovered =
-            self.render_fill_kill_event_chart(ui, &domain, ui.available_height().max(96.0));
-        if !top_hovered && !bottom_hovered {
-            self.fill_kill_hover_ts = None;
-        }
-    }
-
     fn render_trades_tape_pane_body(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) {
         ui.set_min_size(egui::vec2(48.0, 48.0));
         ui.add_space(2.0);
@@ -1925,467 +1828,6 @@ impl OrderBookApp {
                 }
             });
     }
-
-    fn render_fill_kill_kpis(&self, ui: &mut egui::Ui, kpis: &FillKillKpis) {
-        let (ratio_text, ratio_color) = match kpis.cum_ratio {
-            RatioValue::Na => ("N/A".to_string(), DIM_GRAY),
-            RatioValue::Infinite => ("∞".to_string(), egui::Color32::WHITE),
-            RatioValue::Finite(value) => (format!("{value:.2}"), egui::Color32::WHITE),
-        };
-        let net_color = if kpis.cum_net_qty > 0.0 {
-            BID_COLOR
-        } else if kpis.cum_net_qty < 0.0 {
-            ASK_COLOR
-        } else {
-            egui::Color32::GRAY
-        };
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} Fill {:.3}",
-                    rolling_window_label(),
-                    kpis.cum_fill_qty
-                ))
-                .color(CYAN_COLOR)
-                .small(),
-            );
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} Kill {:.3}",
-                    rolling_window_label(),
-                    kpis.cum_kill_qty
-                ))
-                .color(AMBER_COLOR)
-                .small(),
-            );
-            ui.label(
-                egui::RichText::new(format!("{} F:K {}", rolling_window_label(), ratio_text))
-                    .color(ratio_color)
-                    .small()
-                    .strong(),
-            );
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} Net {:.3}",
-                    rolling_window_label(),
-                    kpis.cum_net_qty
-                ))
-                .color(net_color)
-                .small(),
-            );
-            ui.label(
-                egui::RichText::new(format!("Overfill {:.1}%", kpis.overfill_pct))
-                    .color(AMBER_COLOR)
-                    .small(),
-            );
-        });
-    }
-
-    fn compute_shared_time_domain<'a>(
-        &self,
-        cumulative: &'a [CumulativeSample],
-        events: &'a [FillKillSample],
-    ) -> FillKillTimeDomain<'a> {
-        let mut has_samples = false;
-        let mut last_ts = 0_u64;
-
-        if let Some(sample) = cumulative.last() {
-            has_samples = true;
-            last_ts = last_ts.max(sample.timestamp_ms);
-        }
-        if let Some(sample) = events.last() {
-            has_samples = true;
-            last_ts = last_ts.max(sample.timestamp_ms);
-        }
-
-        if !has_samples {
-            return FillKillTimeDomain {
-                start_ms: 0,
-                end_ms: 1,
-                cumulative: &[],
-                events: &[],
-            };
-        }
-
-        let start_ms = last_ts.saturating_sub(ROLLING_WINDOW_MS);
-        let end_ms = if last_ts <= start_ms {
-            start_ms.saturating_add(1)
-        } else {
-            last_ts
-        };
-
-        let cum_start = cumulative.partition_point(|sample| sample.timestamp_ms < start_ms);
-        let cum_end = cumulative.partition_point(|sample| sample.timestamp_ms <= end_ms);
-        let event_start = events.partition_point(|sample| sample.timestamp_ms < start_ms);
-        let event_end = events.partition_point(|sample| sample.timestamp_ms <= end_ms);
-
-        FillKillTimeDomain {
-            start_ms,
-            end_ms,
-            cumulative: &cumulative[cum_start..cum_end],
-            events: &events[event_start..event_end],
-        }
-    }
-
-    fn project_time_x(plot: egui::Rect, timestamp_ms: f64, start_ms: u64, end_ms: u64) -> f32 {
-        let span = end_ms.saturating_sub(start_ms).max(1) as f64;
-        let x_frac = ((timestamp_ms - start_ms as f64) / span).clamp(0.0, 1.0) as f32;
-        plot.left() + x_frac * plot.width()
-    }
-    fn render_fill_kill_cumulative_chart(
-        &mut self,
-        ui: &mut egui::Ui,
-        domain: &FillKillTimeDomain<'_>,
-        panel_h: f32,
-    ) -> bool {
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), panel_h.max(96.0)),
-            egui::Sense::hover(),
-        );
-        let painter = ui.painter();
-
-        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(16, 20, 27));
-        painter.text(
-            egui::pos2(rect.left() + 8.0, rect.top() + 6.0),
-            egui::Align2::LEFT_TOP,
-            format!("Rolling {}", rolling_window_label()),
-            egui::FontId::proportional(10.0),
-            egui::Color32::GRAY,
-        );
-
-        let pad_left = 52.0;
-        let pad_right = 8.0;
-        let pad_top = 20.0;
-        let pad_bottom = 18.0;
-        let plot = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + pad_left, rect.top() + pad_top),
-            egui::pos2(rect.right() - pad_right, rect.bottom() - pad_bottom),
-        );
-        if plot.width() <= 2.0 || plot.height() <= 2.0 {
-            return false;
-        }
-
-        if domain.cumulative.is_empty() {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                format!("Collecting {} series...", rolling_window_label()),
-                egui::FontId::proportional(11.0),
-                DIM_GRAY,
-            );
-            return false;
-        }
-
-        let y_max = domain
-            .cumulative
-            .iter()
-            .fold(0.0_f64, |acc, sample| {
-                acc.max(sample.cum_fill_qty).max(sample.cum_kill_qty)
-            })
-            .max(1.0);
-
-        for i in 0..=3 {
-            let y = plot.top() + (i as f32 / 3.0) * plot.height();
-            painter.line_segment(
-                [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(32, 36, 44)),
-            );
-        }
-
-        painter.text(
-            egui::pos2(plot.left() - 4.0, plot.top()),
-            egui::Align2::RIGHT_TOP,
-            format!("{y_max:.2}"),
-            egui::FontId::monospace(10.0),
-            DIM_GRAY,
-        );
-        painter.text(
-            egui::pos2(plot.left() - 4.0, plot.bottom()),
-            egui::Align2::RIGHT_BOTTOM,
-            "0.0",
-            egui::FontId::monospace(10.0),
-            DIM_GRAY,
-        );
-        painter.text(
-            egui::pos2(plot.left(), plot.bottom() + 3.0),
-            egui::Align2::LEFT_TOP,
-            format!("{} ago", rolling_window_label()),
-            egui::FontId::proportional(9.0),
-            DIM_GRAY,
-        );
-        painter.text(
-            egui::pos2(plot.right(), plot.bottom() + 3.0),
-            egui::Align2::RIGHT_TOP,
-            "now",
-            egui::FontId::proportional(9.0),
-            DIM_GRAY,
-        );
-
-        let project = |timestamp_ms: u64, value: f64| -> egui::Pos2 {
-            let x = Self::project_time_x(plot, timestamp_ms as f64, domain.start_ms, domain.end_ms);
-            let y_frac = (value / y_max).clamp(0.0, 1.0) as f32;
-            egui::pos2(x, plot.bottom() - y_frac * plot.height())
-        };
-
-        let fill_points: Vec<egui::Pos2> = domain
-            .cumulative
-            .iter()
-            .map(|sample| project(sample.timestamp_ms, sample.cum_fill_qty))
-            .collect();
-        let kill_points: Vec<egui::Pos2> = domain
-            .cumulative
-            .iter()
-            .map(|sample| project(sample.timestamp_ms, sample.cum_kill_qty))
-            .collect();
-
-        if fill_points.len() >= 2 {
-            painter.add(egui::Shape::line(
-                fill_points,
-                egui::Stroke::new(1.8_f32, CYAN_COLOR),
-            ));
-        }
-        if kill_points.len() >= 2 {
-            painter.add(egui::Shape::line(
-                kill_points,
-                egui::Stroke::new(1.8_f32, AMBER_COLOR),
-            ));
-        }
-
-        painter.text(
-            egui::pos2(plot.left() + 6.0, plot.top() + 4.0),
-            egui::Align2::LEFT_TOP,
-            "Fill",
-            egui::FontId::proportional(9.0),
-            CYAN_COLOR,
-        );
-        painter.text(
-            egui::pos2(plot.left() + 36.0, plot.top() + 4.0),
-            egui::Align2::LEFT_TOP,
-            "Kill",
-            egui::FontId::proportional(9.0),
-            AMBER_COLOR,
-        );
-
-        let hovered_here = response
-            .hover_pos()
-            .is_some_and(|pointer| response.hovered() && plot.contains(pointer));
-        if hovered_here {
-            if let Some(pointer) = response.hover_pos() {
-                let x_frac = ((pointer.x - plot.left()) / plot.width()).clamp(0.0, 1.0) as f64;
-                let hover_ts = domain.start_ms as f64
-                    + x_frac * domain.end_ms.saturating_sub(domain.start_ms).max(1) as f64;
-                self.fill_kill_hover_ts = Some(hover_ts);
-            }
-        }
-
-        if let Some(hover_ts) = self.fill_kill_hover_ts {
-            let x = Self::project_time_x(plot, hover_ts, domain.start_ms, domain.end_ms);
-            if x >= plot.left() && x <= plot.right() {
-                painter.line_segment(
-                    [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 130, 150)),
-                );
-            }
-        }
-
-        hovered_here
-    }
-
-    fn render_fill_kill_event_chart(
-        &mut self,
-        ui: &mut egui::Ui,
-        domain: &FillKillTimeDomain<'_>,
-        panel_h: f32,
-    ) -> bool {
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), panel_h.max(96.0)),
-            egui::Sense::hover(),
-        );
-        let painter = ui.painter();
-
-        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(16, 20, 27));
-        painter.text(
-            egui::pos2(rect.left() + 8.0, rect.top() + 6.0),
-            egui::Align2::LEFT_TOP,
-            "Events (signed log ratio)",
-            egui::FontId::proportional(10.0),
-            egui::Color32::GRAY,
-        );
-
-        let pad_left = 52.0;
-        let pad_right = 8.0;
-        let pad_top = 24.0;
-        let pad_bottom = 18.0;
-        let plot = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + pad_left, rect.top() + pad_top),
-            egui::pos2(rect.right() - pad_right, rect.bottom() - pad_bottom),
-        );
-        if plot.width() <= 2.0 || plot.height() <= 2.0 {
-            return false;
-        }
-
-        for y_level in -2..=2 {
-            let frac = (y_level as f64 + EVENT_LOG_RANGE) / (2.0 * EVENT_LOG_RANGE);
-            let y = plot.bottom() - frac as f32 * plot.height();
-            let stroke = if y_level == 0 {
-                egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(70, 90, 120))
-            } else {
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(32, 36, 44))
-            };
-            painter.line_segment(
-                [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-                stroke,
-            );
-            let label = if y_level > 0 {
-                format!("+{y_level}")
-            } else {
-                format!("{y_level}")
-            };
-            painter.text(
-                egui::pos2(plot.left() - 4.0, y),
-                egui::Align2::RIGHT_CENTER,
-                label,
-                egui::FontId::monospace(10.0),
-                DIM_GRAY,
-            );
-        }
-
-        painter.text(
-            egui::pos2(plot.left(), plot.bottom() + 3.0),
-            egui::Align2::LEFT_TOP,
-            format!("{} ago", rolling_window_label()),
-            egui::FontId::proportional(9.0),
-            DIM_GRAY,
-        );
-        painter.text(
-            egui::pos2(plot.right(), plot.bottom() + 3.0),
-            egui::Align2::RIGHT_TOP,
-            "now",
-            egui::FontId::proportional(9.0),
-            DIM_GRAY,
-        );
-
-        if domain.events.is_empty() {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "Collecting event samples...",
-                egui::FontId::proportional(11.0),
-                DIM_GRAY,
-            );
-        } else {
-            let max_fill = domain
-                .events
-                .iter()
-                .map(|sample| sample.fill_qty)
-                .fold(0.0_f64, f64::max);
-
-            let mut last_infinite_x = f32::NEG_INFINITY;
-            for sample in domain.events {
-                let x = Self::project_time_x(
-                    plot,
-                    sample.timestamp_ms as f64,
-                    domain.start_ms,
-                    domain.end_ms,
-                );
-
-                if self.fill_kill_show_infinity && sample.ratio == RatioValue::Infinite {
-                    let marker_color = if self.fill_kill_highlight_overfill && sample.overfill {
-                        AMBER_COLOR
-                    } else {
-                        egui::Color32::WHITE
-                    };
-                    let top_pos = egui::pos2(x, plot.top() - 8.0);
-                    painter.circle_filled(top_pos, 2.4, marker_color);
-                    if x - last_infinite_x >= 24.0 {
-                        painter.text(
-                            egui::pos2(x, plot.top() - 15.0),
-                            egui::Align2::CENTER_TOP,
-                            "∞",
-                            egui::FontId::monospace(9.0),
-                            marker_color,
-                        );
-                        last_infinite_x = x;
-                    }
-                }
-
-                let Some(log_ratio) = sample.signed_log_ratio else {
-                    continue;
-                };
-                let y_frac = ((log_ratio + EVENT_LOG_RANGE) / (2.0 * EVENT_LOG_RANGE))
-                    .clamp(0.0, 1.0) as f32;
-                let y = plot.bottom() - y_frac * plot.height();
-                let point = egui::pos2(x, y);
-                let side_color = match sample.direction {
-                    BurstDirection::Buy => BID_COLOR,
-                    BurstDirection::Sell => ASK_COLOR,
-                };
-                let radius = if max_fill > 0.0 {
-                    2.0 + ((sample.fill_qty / max_fill).clamp(0.0, 1.0) as f32) * 4.0
-                } else {
-                    3.0
-                };
-                painter.circle_filled(point, radius, side_color.linear_multiply(0.9));
-                if self.fill_kill_highlight_overfill && sample.overfill {
-                    painter.circle_stroke(
-                        point,
-                        radius + 1.4_f32,
-                        egui::Stroke::new(1.0_f32, AMBER_COLOR),
-                    );
-                }
-            }
-        }
-
-        painter.text(
-            egui::pos2(plot.left() + 6.0, plot.top() + 4.0),
-            egui::Align2::LEFT_TOP,
-            "Buy",
-            egui::FontId::proportional(9.0),
-            BID_COLOR,
-        );
-        painter.text(
-            egui::pos2(plot.left() + 30.0, plot.top() + 4.0),
-            egui::Align2::LEFT_TOP,
-            "Sell",
-            egui::FontId::proportional(9.0),
-            ASK_COLOR,
-        );
-        painter.text(
-            egui::pos2(plot.left() + 58.0, plot.top() + 4.0),
-            egui::Align2::LEFT_TOP,
-            "y=log10((fill+1e-2)/(kill+1e-2))",
-            egui::FontId::proportional(9.0),
-            egui::Color32::GRAY,
-        );
-
-        let hovered_here = response
-            .hover_pos()
-            .is_some_and(|pointer| response.hovered() && plot.contains(pointer));
-        if hovered_here {
-            if let Some(pointer) = response.hover_pos() {
-                let x_frac = ((pointer.x - plot.left()) / plot.width()).clamp(0.0, 1.0) as f64;
-                let hover_ts = domain.start_ms as f64
-                    + x_frac * domain.end_ms.saturating_sub(domain.start_ms).max(1) as f64;
-                self.fill_kill_hover_ts = Some(hover_ts);
-            }
-        }
-
-        if let Some(hover_ts) = self.fill_kill_hover_ts {
-            let x = Self::project_time_x(plot, hover_ts, domain.start_ms, domain.end_ms);
-            if x >= plot.left() && x <= plot.right() {
-                painter.line_segment(
-                    [
-                        egui::pos2(x, plot.top() - 16.0),
-                        egui::pos2(x, plot.bottom()),
-                    ],
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 130, 150)),
-                );
-            }
-        }
-
-        hovered_here
-    }
 }
 
 // A cloneable snapshot of the shared state for the UI to consume.
@@ -2395,8 +1837,6 @@ pub struct StateSnapshot {
     pub asks: Arc<Vec<(f64, f64)>>,
     pub depth_history_epoch: u64,
     pub trade_epoch: u64,
-    pub fill_kill_epoch: u64,
-    pub cumulative_epoch: u64,
     pub spread: f64,
     pub mid_price: f64,
     pub imbalance: f64,
@@ -2408,13 +1848,11 @@ pub struct StateSnapshot {
     pub book_ask_count: usize,
     pub trades: Arc<Vec<(u64, f64, f64, bool)>>, // (timestamp, price, qty, is_buy)
     pub depth_slices: Arc<Vec<Arc<DepthSlice>>>,
-    pub fill_kill_series: Arc<Vec<FillKillSample>>,
-    pub cumulative_series: Arc<Vec<CumulativeSample>>,
-    pub fill_kill_kpis: FillKillKpis,
     pub buy_impact: MarketImpact,
     pub sell_impact: MarketImpact,
     pub tick_size: f64,
     pub price_decimals: usize,
+    pub metrics: crate::metrics::MetricsSnapshot,
 }
 
 impl SharedState {
@@ -2484,30 +1922,6 @@ impl SharedState {
             );
             self.snapshot_trade_epoch = self.trade_epoch;
         }
-        if self.snapshot_fill_kill_epoch != self.fill_kill_epoch {
-            self.snapshot_fill_kill_series = Arc::new(
-                self.micro_metrics
-                    .fill_kill_history
-                    .samples
-                    .iter()
-                    .cloned()
-                    .collect(),
-            );
-            self.snapshot_fill_kill_epoch = self.fill_kill_epoch;
-        }
-        if self.snapshot_cumulative_epoch != self.cumulative_epoch {
-            self.snapshot_cumulative_series = Arc::new(
-                self.micro_metrics
-                    .cumulative_history
-                    .samples
-                    .iter()
-                    .cloned()
-                    .collect(),
-            );
-            self.snapshot_cumulative_epoch = self.cumulative_epoch;
-        }
-        let fill_kill_kpis = self.micro_metrics.kpi_snapshot();
-
         // Share the rolling heatmap columns only when a new one was recorded.
         // This copies Arc pointers (cheap); the columns themselves are never rebuilt.
         if self.snapshot_depth_slices_epoch != self.depth_history_epoch {
@@ -2522,8 +1936,6 @@ impl SharedState {
             asks: Arc::clone(&self.snapshot_asks),
             depth_history_epoch: self.depth_history_epoch,
             trade_epoch: self.trade_epoch,
-            fill_kill_epoch: self.fill_kill_epoch,
-            cumulative_epoch: self.cumulative_epoch,
             spread,
             mid_price: mid,
             imbalance,
@@ -2535,13 +1947,11 @@ impl SharedState {
             book_ask_count: self.order_book.asks.len(),
             trades: Arc::clone(&self.snapshot_trades),
             depth_slices,
-            fill_kill_series: Arc::clone(&self.snapshot_fill_kill_series),
-            cumulative_series: Arc::clone(&self.snapshot_cumulative_series),
-            fill_kill_kpis,
             buy_impact,
             sell_impact,
             tick_size: self.tick_size,
             price_decimals: self.price_decimals,
+            metrics: self.metrics.snapshot(),
         }
     }
 }
