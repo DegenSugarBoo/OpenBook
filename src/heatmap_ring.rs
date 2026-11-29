@@ -35,12 +35,14 @@ const COVER: f64 = 2.5;
 const COARSEN_AT: f64 = 2.0;
 /// …or this many times smaller (only while buckets are coarser than one tick).
 const REFINE_AT: f64 = 3.0;
-/// Raise the color scale when a column exceeds it by this factor.
-const SCALE_UP_AT: f32 = 1.25;
-/// Lower the color scale when the grid max falls below it by this factor.
-const SCALE_DOWN_AT: f32 = 1.6;
-/// Recompute the exact grid max every this many ingested columns.
-const RESCAN_EVERY: u32 = 64;
+/// Re-derive the color scale every this many ingested columns (16 × 250 ms = 4 s).
+const RESCAN_EVERY: u32 = 16;
+/// Recolor everything only when the scale moves by more than this fraction.
+const RESCALE_TOLERANCE: f32 = 0.15;
+/// Cells at or above this percentile of non-empty cells render at full brightness.
+const CEILING_PERCENTILE: f64 = 0.995;
+/// Sample at most this many cells when estimating percentiles.
+const PERCENTILE_SAMPLES: usize = 200_000;
 const LUT_N: usize = 256;
 
 pub const HEATMAP_BG: Color32 = Color32::from_rgb(13, 17, 23);
@@ -65,7 +67,14 @@ pub struct HeatRing {
     /// Live columns, oldest first.
     meta: VecDeque<ColMeta>,
     next_slot: usize,
+    /// Quantity that maps to full brightness (a high percentile, so one wall
+    /// does not darken everything else).
     scale_max: f32,
+    /// Median non-empty cell: the knee of the log curve. Dividing by it makes
+    /// the curve independent of the symbol's quantity units.
+    scale_ref: f32,
+    /// Contrast exponent applied after the log mapping (1 = neutral, <1 brighter).
+    gamma: f32,
     since_rescan: u32,
     lut_bid: Vec<Color32>,
     lut_ask: Vec<Color32>,
@@ -91,6 +100,8 @@ impl HeatRing {
             meta: VecDeque::with_capacity(cols),
             next_slot: 0,
             scale_max: 0.0,
+            scale_ref: 1.0,
+            gamma: 1.0,
             since_rescan: 0,
             lut_bid: (0..LUT_N).map(|i| ramp(i as f32 / (LUT_N - 1) as f32, true)).collect(),
             lut_ask: (0..LUT_N).map(|i| ramp(i as f32 / (LUT_N - 1) as f32, false)).collect(),
@@ -220,7 +231,7 @@ impl HeatRing {
         for slice in &slices[skip..] {
             self.ingest(slice);
         }
-        self.scale_max = self.exact_max();
+        self.rescale(true);
         self.full_dirty = true;
     }
 
@@ -262,33 +273,68 @@ impl HeatRing {
             self.dirty_slots.push(slot);
         }
 
-        if col_max > self.scale_max * SCALE_UP_AT {
-            self.scale_max = col_max;
-            self.full_dirty = true;
-        }
         self.since_rescan += 1;
-        if self.since_rescan >= RESCAN_EVERY {
-            self.since_rescan = 0;
-            let m = self.exact_max();
-            if m > 0.0 && m * SCALE_DOWN_AT < self.scale_max {
-                self.scale_max = m;
-                self.full_dirty = true;
-            }
+        // First data, or the scale is unset: set it now. Otherwise re-derive periodically.
+        if self.scale_max <= 0.0 && col_max > 0.0 {
+            self.rescale(true);
+        } else if self.since_rescan >= RESCAN_EVERY {
+            self.rescale(false);
         }
     }
 
-    fn exact_max(&self) -> f32 {
-        self.meta
-            .iter()
-            .flat_map(|m| &self.cells[m.slot * self.rows..(m.slot + 1) * self.rows])
-            .fold(0.0_f32, |acc, &c| acc.max(c.abs()))
+    /// Re-derive the color scale from a percentile sample of non-empty cells.
+    /// Marks a full recolor only when the scale moved noticeably (or `force`).
+    fn rescale(&mut self, force: bool) {
+        self.since_rescan = 0;
+        let total = self.meta.len() * self.rows;
+        let stride = (total / PERCENTILE_SAMPLES).max(1);
+        let mut sample: Vec<f32> = Vec::with_capacity(total.min(PERCENTILE_SAMPLES) + 1);
+        for m in &self.meta {
+            let col = &self.cells[m.slot * self.rows..(m.slot + 1) * self.rows];
+            let mut i = (m.slot * 7) % stride;
+            while i < col.len() {
+                let c = col[i].abs();
+                if c > 0.0 {
+                    sample.push(c);
+                }
+                i += stride;
+            }
+        }
+        let Some((reference, ceiling)) = percentiles(&mut sample) else {
+            return;
+        };
+        let moved = |old: f32, new: f32| old <= 0.0 || ((new - old) / old).abs() > RESCALE_TOLERANCE;
+        if force || moved(self.scale_max, ceiling) || moved(self.scale_ref, reference) {
+            self.scale_max = ceiling;
+            self.scale_ref = reference;
+            self.full_dirty = true;
+        }
+    }
+
+    /// Contrast control: `gamma < 1` lifts faint liquidity, `> 1` keeps only the big levels bright.
+    pub fn set_gamma(&mut self, gamma: f32) {
+        let gamma = gamma.clamp(0.2, 4.0);
+        if (gamma - self.gamma).abs() > 1e-4 {
+            self.gamma = gamma;
+            self.full_dirty = true;
+        }
+    }
+
+    pub fn gamma(&self) -> f32 {
+        self.gamma
+    }
+
+    /// `(reference, ceiling)` quantities of the current color scale.
+    pub fn scale(&self) -> (f32, f32) {
+        (self.scale_ref, self.scale_max)
     }
 
     fn color(&self, cell: f32, inv_log_max: f32) -> Color32 {
         if cell == 0.0 {
             return HEATMAP_BG;
         }
-        let t = ((1.0 + cell.abs()).ln() * inv_log_max).clamp(0.0, 1.0);
+        let t = ((1.0 + cell.abs() / self.scale_ref).ln() * inv_log_max).clamp(0.0, 1.0);
+        let t = if self.gamma == 1.0 { t } else { t.powf(self.gamma) };
         let i = (t * (LUT_N - 1) as f32) as usize;
         if cell > 0.0 {
             self.lut_bid[i]
@@ -298,7 +344,22 @@ impl HeatRing {
     }
 
     fn inv_log_max(&self) -> f32 {
-        1.0 / (1.0 + self.scale_max).ln().max(1e-6)
+        1.0 / (1.0 + self.scale_max / self.scale_ref).ln().max(1e-6)
+    }
+
+    /// Normalized brightness (0..1) for a quantity, matching the texture colors.
+    pub fn intensity(&self, qty: f32) -> f32 {
+        if qty <= 0.0 || self.scale_max <= 0.0 {
+            return 0.0;
+        }
+        let t = ((1.0 + qty / self.scale_ref).ln() * self.inv_log_max()).clamp(0.0, 1.0);
+        t.powf(self.gamma)
+    }
+
+    /// Color of `t` (0..1) on the bid or ask ramp.
+    pub fn ramp_color(&self, t: f32, is_bid: bool) -> Color32 {
+        let i = (t.clamp(0.0, 1.0) * (LUT_N - 1) as f32) as usize;
+        if is_bid { self.lut_bid[i] } else { self.lut_ask[i] }
     }
 
     #[cfg(test)]
@@ -409,6 +470,19 @@ impl HeatRing {
         let c = self.cells[self.meta[idx].slot * self.rows + row];
         (c != 0.0).then(|| (self.row_price(row), c.abs() as f64, c > 0.0))
     }
+}
+
+/// Median and [`CEILING_PERCENTILE`] of `sample` (reordered in place).
+fn percentiles(sample: &mut [f32]) -> Option<(f32, f32)> {
+    if sample.is_empty() {
+        return None;
+    }
+    let n = sample.len();
+    let hi = ((n as f64 - 1.0) * CEILING_PERCENTILE).round() as usize;
+    let ceiling = *sample.select_nth_unstable_by(hi, f32::total_cmp).1;
+    let mid = (n - 1) / 2;
+    let reference = *sample[..=hi].select_nth_unstable_by(mid.min(hi), f32::total_cmp).1;
+    Some((reference.max(f32::MIN_POSITIVE), ceiling.max(reference)))
 }
 
 /// Smallest `tick × {1, 2, 5} × 10^k` that is at least `raw` (never below one tick).

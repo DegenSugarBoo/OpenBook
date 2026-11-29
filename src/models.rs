@@ -366,6 +366,16 @@ impl DepthSlice {
             .map(move |(i, &(off, q))| (base + off as f64, q as f64, i < bids_len))
     }
 
+    /// Best bid and best ask of this column (bids are stored ascending, asks ascending).
+    pub fn best_bid_ask(&self) -> (Option<f64>, Option<f64>) {
+        let base = self.base_price;
+        let (bids, asks) = self.levels.split_at(self.bids_len);
+        (
+            bids.last().map(|l| base + l.0 as f64),
+            asks.first().map(|l| base + l.0 as f64),
+        )
+    }
+
     /// Levels whose price lies in `[price_min, price_max]`, as `(price, qty, is_bid)`.
     /// Uses binary search on each side, so cost is proportional to the levels returned.
     pub fn levels_in_range(
