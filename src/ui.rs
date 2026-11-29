@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod heatmap_view;
+mod ladder_view;
+mod tape_view;
 mod flow_view;
 mod stats_bar;
 
@@ -22,13 +24,9 @@ const DEPTH_LEVELS: usize = 15;
 
 const BID_COLOR: egui::Color32 = egui::Color32::from_rgb(0, 200, 80);
 const BID_BRIGHT: egui::Color32 = egui::Color32::from_rgb(50, 255, 100);
-const BID_DIM: egui::Color32 = egui::Color32::from_rgb(0, 100, 40);
 const ASK_COLOR: egui::Color32 = egui::Color32::from_rgb(220, 50, 50);
 const ASK_BRIGHT: egui::Color32 = egui::Color32::from_rgb(255, 80, 80);
-const ASK_DIM: egui::Color32 = egui::Color32::from_rgb(120, 0, 0);
 const AMBER_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 180, 70);
-const TAPE_ROW_CAP_MIN: usize = 20;
-const TAPE_ROW_CAP_MAX: usize = 300;
 const PICKER_MAX_ROWS: usize = 8;
 const REPAINT_MS_IDLE: u64 = 66;
 const REPAINT_MS_ACTIVE: u64 = 16;
@@ -51,15 +49,6 @@ struct PickerRow {
     change_pct: f64,
     quote_volume: f64,
     fuzzy_score: i32,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct TapeRow {
-    timestamp_ms: u64,
-    is_buy: bool,
-    price: f64,
-    qty: f64,
-    notional_usd: f64,
 }
 
 /// Aggregate book levels into ladder buckets using integer tick indexes.
@@ -109,49 +98,6 @@ fn format_volume(vol: f64) -> String {
         format!("{:.0}", vol)
     }
 }
-
-fn build_tape_rows(
-    trades: &[(u64, f64, f64, bool)],
-    min_notional: Option<f64>,
-    row_cap: usize,
-) -> Vec<TapeRow> {
-    if row_cap == 0 {
-        return Vec::new();
-    }
-
-    let min_notional = min_notional.and_then(|value| {
-        if value.is_finite() {
-            Some(value.max(0.0))
-        } else {
-            None
-        }
-    });
-    let mut rows = Vec::with_capacity(row_cap.min(trades.len()));
-
-    for &(timestamp_ms, price, qty, is_buy) in trades.iter().rev() {
-        let notional_usd = price * qty;
-        if let Some(min) = min_notional {
-            if notional_usd < min {
-                continue;
-            }
-        }
-
-        rows.push(TapeRow {
-            timestamp_ms,
-            is_buy,
-            price,
-            qty,
-            notional_usd,
-        });
-
-        if rows.len() >= row_cap {
-            break;
-        }
-    }
-
-    rows
-}
-
 fn format_hms_millis(timestamp_ms: u64) -> String {
     let day_ms = timestamp_ms % 86_400_000;
     let hours = day_ms / 3_600_000;
@@ -174,9 +120,7 @@ pub struct OrderBookApp {
     picker_last_epoch: u64,
     picker_last_query: String,
     picker_filtered: Vec<PickerRow>,
-    bin_width_input: String,
     active_symbol: String,
-    active_bin_width: f64,
     impact_notional_usd: f64,
     impact_notional_input: String,
     impact_side_is_buy: bool,
@@ -193,13 +137,11 @@ pub struct OrderBookApp {
     delete_confirm_open: bool,
     layout_error_message: Option<String>,
     persist_layout_store_on_next_frame: bool,
-    tape_min_notional_enabled: bool,
-    tape_min_notional_usd: f64,
-    tape_min_notional_input: String,
-    tape_row_cap: usize,
     heatmap_view: heatmap_view::HeatmapView,
     stats_bar: stats_bar::StatsBar,
     flow_view: flow_view::FlowView,
+    ladder_view: ladder_view::LadderView,
+    tape_view: tape_view::TapeView,
     // Heatmap state
     desync_reconnect_deadline: Option<Instant>,
     last_interaction_time: Instant,
@@ -324,7 +266,6 @@ impl OrderBookApp {
         persist_layout_store_on_next_frame: bool,
     ) -> Self {
         let default_symbol = "btcusdt".to_string();
-        let default_bin = 1.0;
         Self {
             shared,
             shutdown_flag,
@@ -338,9 +279,7 @@ impl OrderBookApp {
             picker_last_epoch: 0,
             picker_last_query: String::new(),
             picker_filtered: Vec::new(),
-            bin_width_input: "1".to_string(),
             active_symbol: default_symbol,
-            active_bin_width: default_bin,
             impact_notional_usd: 10_000.0,
             impact_notional_input: "10000".to_string(),
             impact_side_is_buy: true,
@@ -357,13 +296,11 @@ impl OrderBookApp {
             delete_confirm_open: false,
             layout_error_message: None,
             persist_layout_store_on_next_frame,
-            tape_min_notional_enabled: false,
-            tape_min_notional_usd: 10_000.0,
-            tape_min_notional_input: "10000".to_string(),
-            tape_row_cap: 120,
             heatmap_view: heatmap_view::HeatmapView::new(),
             stats_bar: stats_bar::StatsBar::new(),
             flow_view: flow_view::FlowView::new(),
+            ladder_view: ladder_view::LadderView::new(),
+            tape_view: tape_view::TapeView::new(),
             desync_reconnect_deadline: None,
             last_interaction_time: Instant::now(),
         }
@@ -388,14 +325,13 @@ impl OrderBookApp {
         } else {
             symbol
         };
-        let bin_width: f64 = self.bin_width_input.trim().parse().unwrap_or(1.0);
-        let bin_width = if bin_width <= 0.0 { 1.0 } else { bin_width };
 
         self.active_symbol = symbol.clone();
-        self.active_bin_width = bin_width;
 
         // Reset heatmap state
         self.heatmap_view.reset();
+        self.ladder_view.reset();
+        self.tape_view.reset();
         self.desync_reconnect_deadline = None;
 
         spawn_ws_task(
@@ -1352,185 +1288,18 @@ impl OrderBookApp {
         ui.add_space(2.0);
         self.flow_view.show(ui, state);
     }
-
     fn render_order_book_pane_body(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) {
         ui.set_min_size(egui::vec2(48.0, 48.0));
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Bin:").color(egui::Color32::GRAY));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.bin_width_input)
-                    .desired_width(70.0)
-                    .font(egui::TextStyle::Monospace),
-            );
-            if let Ok(val) = self.bin_width_input.trim().parse::<f64>() {
-                if val > 0.0 {
-                    self.active_bin_width = val;
-                }
-            }
-        });
-        ui.add_space(4.0);
-
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                self.render_order_book_vertical(ui, state);
-            });
+        if self.ladder_view.show(ui, state) {
+            ui.ctx().request_repaint();
+        }
     }
 
-    /// Vertical stacked order book: asks on top (descending), spread in middle, bids below (descending)
-    fn render_order_book_vertical(&self, ui: &mut egui::Ui, state: &StateSnapshot) {
-        let bucket_size = self.active_bin_width;
-
-        let bids = aggregate_ladder(
-            &state.bids,
-            bucket_size,
-            state.tick_size,
-            false,
-            DEPTH_LEVELS,
-        );
-        let asks = aggregate_ladder(
-            &state.asks,
-            bucket_size,
-            state.tick_size,
-            true,
-            DEPTH_LEVELS,
-        );
-
-        let max_qty = bids
-            .iter()
-            .chain(asks.iter())
-            .map(|(_, q)| *q)
-            .fold(0.0f64, f64::max);
-
-        let available_w = ui.available_width();
-        let row_h = 18.0_f32;
-        let price_w = 90.0_f32;
-        let qty_w = 80.0_f32;
-        let bar_w = (available_w - price_w - qty_w - 12.0).max(20.0);
-
-        // Header
-        ui.horizontal(|ui| {
-            ui.allocate_ui(egui::vec2(price_w, 14.0), |ui| {
-                ui.label(
-                    egui::RichText::new("PRICE")
-                        .color(egui::Color32::GRAY)
-                        .small(),
-                );
-            });
-            ui.allocate_ui(egui::vec2(qty_w, 14.0), |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new("QTY")
-                            .color(egui::Color32::GRAY)
-                            .small(),
-                    );
-                });
-            });
-        });
+    fn render_trades_tape_pane_body(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) {
+        ui.set_min_size(egui::vec2(48.0, 48.0));
         ui.add_space(2.0);
-
-        // Asks (reversed so lowest ask is at bottom, meeting the spread)
-        for (i, &(price, qty)) in asks.iter().enumerate().rev() {
-            let is_best = i == 0;
-            let color = if is_best { ASK_BRIGHT } else { ASK_COLOR };
-            let ratio = if max_qty > 0.0 { qty / max_qty } else { 0.0 };
-
-            ui.horizontal(|ui| {
-                // Price
-                ui.allocate_ui(egui::vec2(price_w, row_h), |ui| {
-                    ui.label(
-                        egui::RichText::new(format_price(price, state.price_decimals))
-                            .color(color)
-                            .strong(),
-                    );
-                });
-                // Qty
-                ui.allocate_ui(egui::vec2(qty_w, row_h), |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(format!("{:.4}", qty)).color(color));
-                    });
-                });
-                // Bar
-                let (bar_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(bar_w, row_h), egui::Sense::hover());
-                let fill_w = (ratio as f32 * bar_w).max(0.0);
-                if fill_w > 0.0 {
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(bar_rect.left_top(), egui::vec2(fill_w, row_h)),
-                        0.0,
-                        if is_best {
-                            ASK_COLOR.linear_multiply(0.5)
-                        } else {
-                            ASK_DIM
-                        },
-                    );
-                }
-            });
-        }
-
-        // Last traded price separator
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            let (ltp_text, ltp_color) = if let Some(&(_, price, _, is_buy)) = state.trades.last() {
-                let color = if is_buy {
-                    egui::Color32::from_rgb(0, 255, 0)
-                } else {
-                    egui::Color32::from_rgb(255, 80, 80)
-                };
-                (
-                    format!("--- LTP: {} ---", format_price(price, state.price_decimals)),
-                    color,
-                )
-            } else {
-                (
-                    format!(
-                        "--- Spread: {} ---",
-                        format_price(state.spread, state.price_decimals)
-                    ),
-                    egui::Color32::from_rgb(200, 100, 255),
-                )
-            };
-            ui.label(egui::RichText::new(ltp_text).color(ltp_color).small());
-        });
-        ui.add_space(2.0);
-
-        // Bids (highest at top, descending)
-        for (i, &(price, qty)) in bids.iter().enumerate() {
-            let is_best = i == 0;
-            let color = if is_best { BID_BRIGHT } else { BID_COLOR };
-            let ratio = if max_qty > 0.0 { qty / max_qty } else { 0.0 };
-
-            ui.horizontal(|ui| {
-                // Price
-                ui.allocate_ui(egui::vec2(price_w, row_h), |ui| {
-                    ui.label(
-                        egui::RichText::new(format_price(price, state.price_decimals))
-                            .color(color)
-                            .strong(),
-                    );
-                });
-                // Qty
-                ui.allocate_ui(egui::vec2(qty_w, row_h), |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(format!("{:.4}", qty)).color(color));
-                    });
-                });
-                // Bar
-                let (bar_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(bar_w, row_h), egui::Sense::hover());
-                let fill_w = (ratio as f32 * bar_w).max(0.0);
-                if fill_w > 0.0 {
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(bar_rect.left_top(), egui::vec2(fill_w, row_h)),
-                        0.0,
-                        if is_best {
-                            BID_COLOR.linear_multiply(0.5)
-                        } else {
-                            BID_DIM
-                        },
-                    );
-                }
-            });
+        if self.tape_view.show(ui, state) {
+            ui.ctx().request_repaint();
         }
     }
 
@@ -1668,164 +1437,6 @@ impl OrderBookApp {
                     )
                 };
                 row("Status:", status.0, status.1);
-            });
-    }
-    fn render_trades_tape_pane_body(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) {
-        ui.set_min_size(egui::vec2(48.0, 48.0));
-        ui.add_space(2.0);
-
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Rows:").color(egui::Color32::GRAY));
-            let mut row_cap = self.tape_row_cap as i64;
-            ui.add(
-                egui::DragValue::new(&mut row_cap)
-                    .range(TAPE_ROW_CAP_MIN as i64..=TAPE_ROW_CAP_MAX as i64)
-                    .speed(1.0),
-            );
-            self.tape_row_cap =
-                row_cap.clamp(TAPE_ROW_CAP_MIN as i64, TAPE_ROW_CAP_MAX as i64) as usize;
-
-            ui.separator();
-            ui.checkbox(&mut self.tape_min_notional_enabled, "Min $");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.tape_min_notional_input)
-                    .desired_width(100.0)
-                    .font(egui::TextStyle::Monospace),
-            );
-        });
-
-        if let Ok(value) = self.tape_min_notional_input.trim().parse::<f64>() {
-            if value.is_finite() {
-                self.tape_min_notional_usd = value.max(0.0);
-            }
-        }
-
-        let min_notional = if self.tape_min_notional_enabled {
-            Some(self.tape_min_notional_usd.max(0.0))
-        } else {
-            None
-        };
-
-        let rows_unfiltered = state.trades.len();
-        let rows_after_filter = if let Some(min) = min_notional {
-            state
-                .trades
-                .iter()
-                .filter(|(_, price, qty, _)| (*price * *qty) >= min)
-                .count()
-        } else {
-            rows_unfiltered
-        };
-        let rows = build_tape_rows(state.trades.as_slice(), min_notional, self.tape_row_cap);
-
-        ui.label(
-            egui::RichText::new(format!(
-                "Showing {}/{} (of {})",
-                rows.len(),
-                rows_after_filter,
-                rows_unfiltered
-            ))
-            .color(egui::Color32::GRAY)
-            .small(),
-        );
-        ui.add_space(4.0);
-
-        if rows_unfiltered == 0 {
-            ui.label(
-                egui::RichText::new("No trades yet.")
-                    .color(egui::Color32::GRAY)
-                    .italics(),
-            );
-            return;
-        }
-
-        if rows_after_filter == 0 {
-            ui.label(
-                egui::RichText::new("No trades match current min size filter.")
-                    .color(egui::Color32::GRAY)
-                    .italics(),
-            );
-            return;
-        }
-
-        let time_col_w = 12_usize; // HH:MM:SS.mmm
-        let side_col_w = 4_usize; // BUY/SELL
-        let price_col_w = rows
-            .iter()
-            .map(|row| format_price(row.price, state.price_decimals).len())
-            .max()
-            .unwrap_or(5)
-            .max("Price".len());
-        let qty_col_w = rows
-            .iter()
-            .map(|row| format!("{:.4}", row.qty).len())
-            .max()
-            .unwrap_or(3)
-            .max("Qty".len());
-        let notional_col_w = rows
-            .iter()
-            .map(|row| format!("${:.2}", row.notional_usd).len())
-            .max()
-            .unwrap_or(8)
-            .max("Notional".len());
-
-        let header_text = format!(
-            "{:<time_col_w$} {:<side_col_w$} {:>price_col_w$} {:>qty_col_w$} {:>notional_col_w$}",
-            "Time", "Side", "Price", "Qty", "Notional",
-        );
-        ui.label(
-            egui::RichText::new(header_text)
-                .color(egui::Color32::GRAY)
-                .monospace(),
-        );
-        ui.separator();
-
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let base_fmt = egui::TextFormat {
-                    font_id: egui::FontId::monospace(13.0),
-                    color: egui::Color32::WHITE,
-                    ..Default::default()
-                };
-                for row in &rows {
-                    let (side_text, side_color) = if row.is_buy {
-                        ("BUY", BID_BRIGHT)
-                    } else {
-                        ("SELL", ASK_BRIGHT)
-                    };
-                    let mut side_fmt = base_fmt.clone();
-                    side_fmt.color = side_color;
-                    let mut notional_fmt = base_fmt.clone();
-                    notional_fmt.color = side_color;
-
-                    let mut job = egui::text::LayoutJob::default();
-                    job.append(
-                        &format!("{:<time_col_w$} ", format_hms_millis(row.timestamp_ms)),
-                        0.0,
-                        base_fmt.clone(),
-                    );
-                    job.append(&format!("{:<side_col_w$} ", side_text), 0.0, side_fmt);
-                    job.append(
-                        &format!(
-                            "{:>price_col_w$} ",
-                            format_price(row.price, state.price_decimals)
-                        ),
-                        0.0,
-                        base_fmt.clone(),
-                    );
-                    job.append(
-                        &format!("{:>qty_col_w$} ", format!("{:.4}", row.qty)),
-                        0.0,
-                        base_fmt.clone(),
-                    );
-                    job.append(
-                        &format!("{:>notional_col_w$}", format!("${:.2}", row.notional_usd)),
-                        0.0,
-                        notional_fmt,
-                    );
-                    ui.label(job);
-                }
             });
     }
 }

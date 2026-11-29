@@ -1,4 +1,4 @@
-use super::{aggregate_ladder, build_tape_rows, format_hms_millis};
+use super::{aggregate_ladder, format_hms_millis};
 use crate::models::SharedState;
 use ordered_float::OrderedFloat;
 use std::sync::Arc;
@@ -52,83 +52,6 @@ fn ladder_bucketing_is_float_safe() {
     let asks = aggregate_ladder(&[(1.0, 1.0), (2.0, 1.0), (3.0, 1.0)], 1.0, 1.0, true, 2);
     assert_eq!(asks.len(), 2);
     assert_close(asks[0].0, 1.0);
-}
-
-#[test]
-fn build_tape_rows_returns_newest_first() {
-    let trades = vec![
-        (1_000, 100.0, 1.0, true),
-        (2_000, 101.0, 1.0, false),
-        (3_000, 102.0, 1.0, true),
-    ];
-
-    let rows = build_tape_rows(&trades, None, 10);
-
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0].timestamp_ms, 3_000);
-    assert_eq!(rows[1].timestamp_ms, 2_000);
-    assert_eq!(rows[2].timestamp_ms, 1_000);
-}
-
-#[test]
-fn build_tape_rows_min_filter_is_inclusive() {
-    let trades = vec![
-        (1_000, 10.0, 9.0, true),   // 90
-        (2_000, 10.0, 10.0, false), // 100
-        (3_000, 10.0, 12.0, true),  // 120
-    ];
-
-    let rows = build_tape_rows(&trades, Some(100.0), 10);
-
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].timestamp_ms, 3_000);
-    assert_eq!(rows[1].timestamp_ms, 2_000);
-    assert!(rows.iter().all(|row| row.notional_usd >= 100.0));
-}
-
-#[test]
-fn build_tape_rows_without_filter_returns_all_rows() {
-    let trades = vec![
-        (1_000, 10.0, 1.0, true),
-        (2_000, 11.0, 1.0, false),
-        (3_000, 12.0, 1.0, true),
-    ];
-
-    let rows = build_tape_rows(&trades, None, 10);
-
-    assert_eq!(rows.len(), 3);
-}
-
-#[test]
-fn build_tape_rows_applies_row_cap() {
-    let trades = vec![
-        (1_000, 10.0, 1.0, true),
-        (2_000, 11.0, 1.0, false),
-        (3_000, 12.0, 1.0, true),
-    ];
-
-    let rows = build_tape_rows(&trades, None, 2);
-
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].timestamp_ms, 3_000);
-    assert_eq!(rows[1].timestamp_ms, 2_000);
-}
-
-#[test]
-fn build_tape_rows_with_zero_row_cap_returns_empty() {
-    let trades = vec![
-        (1_000, 10.0, 1.0, true),
-        (2_000, 11.0, 1.0, false),
-        (3_000, 12.0, 1.0, true),
-    ];
-    let rows = build_tape_rows(&trades, None, 0);
-    assert!(rows.is_empty());
-}
-
-#[test]
-fn build_tape_rows_handles_empty_input() {
-    let rows = build_tape_rows(&[], Some(100.0), 100);
-    assert!(rows.is_empty());
 }
 
 #[test]
