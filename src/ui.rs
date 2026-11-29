@@ -440,6 +440,30 @@ impl OrderBookApp {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_bench() -> Self {
+        let mut dock_tree = build_default_tree();
+        let pane_tile_ids = ensure_all_panes(&mut dock_tree);
+        Self::from_parts(
+            Arc::new(Mutex::new(SharedState::new())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(PickerSharedState::new())),
+            Arc::new(AtomicBool::new(false)),
+            dock_tree,
+            pane_tile_ids,
+            LayoutStoreV2::default(),
+            0,
+            false,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bench_snapshot(&self, slices: Vec<Arc<DepthSlice>>) -> StateSnapshot {
+        let mut snap = self.shared.lock().unwrap().clone_snapshot(1_000_000.0);
+        snap.depth_slices = Arc::new(slices);
+        snap
+    }
+
     /// Builds the app around already-created shared state, without touching the
     /// network. `new` spawns the feeds first; tests call this directly.
     #[allow(clippy::too_many_arguments)]
@@ -3730,3 +3754,7 @@ impl SharedState {
 #[cfg(test)]
 #[path = "../tests/unit/ui_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/heatmap_bench.rs"]
+mod heatmap_bench;

@@ -301,6 +301,11 @@ impl HeatRing {
         1.0 / (1.0 + self.scale_max).ln().max(1e-6)
     }
 
+    #[cfg(test)]
+    pub(crate) fn force_full_upload(&mut self) {
+        self.full_dirty = true;
+    }
+
     /// Push pending pixels to the texture: a full upload after a regrid or a
     /// color-scale change, otherwise one strip per new column.
     pub fn upload(&mut self, ctx: &egui::Context) {
