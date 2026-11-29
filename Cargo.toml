@@ -21,6 +21,8 @@ reqwest = { version = "0.13", features = ["json"] }
 eframe = { version = "0.37", features = ["persistence"] }
 egui_tiles = { version = "0.18", features = ["serde"] }
 dhat = { version = "0.3", optional = true }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [profile.release]
 opt-level = 3

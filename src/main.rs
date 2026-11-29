@@ -18,11 +18,19 @@ const DEFAULT_TICK_SIZE: f64 = 0.1;
 const DEFAULT_PRICE_DECIMALS: usize = 1;
 const MAX_PRICE_DECIMALS: usize = 8;
 
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
 fn main() -> eframe::Result<()> {
+    init_tracing();
+
     #[cfg(feature = "dhat-heap")]
     let _dhat_profiler = {
         let output_file = format!("dhat-heap-{}.json", std::process::id());
-        eprintln!(
+        tracing::info!(
             "dhat: heap profiling enabled, output file will be '{}' on clean exit",
             output_file
         );
@@ -170,7 +178,7 @@ async fn ticker_ws_loop(
     };
 
     if let Err(err) = fetch_initial_ticker_snapshot(&picker_state, &valid_symbols).await {
-        eprintln!("Initial ticker snapshot failed: {err}");
+        tracing::warn!("Initial ticker snapshot failed: {err}");
     }
 
     loop {
@@ -187,7 +195,7 @@ async fn ticker_ws_loop(
                     let mut state = picker_state.lock().unwrap();
                     state.status = PickerStatus::Reconnecting;
                 }
-                eprintln!("Ticker WS connect error: {err}, retrying in 3s...");
+                tracing::warn!("Ticker WS connect error: {err}, retrying in 3s...");
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             }
@@ -255,7 +263,7 @@ async fn ticker_ws_loop(
             let mut state = picker_state.lock().unwrap();
             state.status = PickerStatus::Stale;
         }
-        eprintln!("Ticker WS disconnected, reconnecting in 3s...");
+        tracing::warn!("Ticker WS disconnected, reconnecting in 3s...");
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
