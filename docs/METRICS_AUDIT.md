@@ -1,5 +1,14 @@
 # Metrics Audit
 
+## Status (metrics layer implemented)
+
+Implemented (pure logic, exchange-time based, unit tested):
+
+- `src/metrics.rs` `MetricsEngine` (`SharedState.metrics`): touch stats + microprice (3.a), depth within 5/10/25 bps with notional imbalance, OFI 10 s/60 s raw and normalized, CVD (qty + notional, 250 ms series over 180 s), trade flow 1 s/10 s/60 s on 100 ms ring buckets with real trade counts (`l-f+1`), liquidation aggregator API (`on_liquidation`, 60 s/5 min, recent list), latency median/p95/stale flag with `set_clock_offset` / `add_offset_sample` (min-RTT re-sync hook) and `tick`, and `snapshot() -> MetricsSnapshot`.
+- `src/micro.rs` `SweepEngine` / `SweepSample` / `SweepAgg` / `SweepWindow` / `SweepRegime`: Fill:Kill replacement (pulled / refilled vs pre/post book aligned by exchange time, `fill_share`, regime, 180 s window with subtract-on-evict incl. cap eviction). Old FillKill types are untouched until the UI is migrated.
+- `src/models.rs`: `Trade.first_id/last_id`, `Trade::trade_count()`. `src/main.rs`: aggTrade `f`/`l` parsed; hooks in `apply_depth_update`, trade loop, periodic prune loop, offset at connect, `reset` at sync.
+- Not done: network wiring of `forceOrder`, periodic `/fapi/v1/time` re-sync calls, UI migration, impact-estimator/heatmap/ladder fixes (sections 2, 5, 6).
+
 Read-only audit of every number the app shows. Line numbers refer to the source tree at audit time
 (`src/main.rs`, `src/models.rs`, `src/micro.rs`, `src/ui.rs`) and will drift as other agents edit.
 
