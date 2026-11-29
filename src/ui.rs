@@ -707,14 +707,15 @@ impl eframe::App for OrderBookApp {
         self.persist_layout_store(storage);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         self.shutdown_flag
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.ticker_shutdown
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = &root_ui.ctx().clone();
         let frame_start = Instant::now();
 
         let repaint_ms =
@@ -813,7 +814,7 @@ impl eframe::App for OrderBookApp {
             }
         }
 
-        let popup_id = egui::Id::new("symbol_picker_popup");
+        let popup_id = egui::Id::unique("symbol_picker_popup");
         let mut picker_input_rect: Option<egui::Rect> = None;
         let mut picker_popup_rect: Option<egui::Rect> = None;
         let mut symbol_has_focus = false;
@@ -828,7 +829,7 @@ impl eframe::App for OrderBookApp {
         let mut persist_layout_store_now = false;
 
         // Top panel: controls + status
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+        egui::Panel::top("header").show(root_ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -1064,7 +1065,7 @@ impl eframe::App for OrderBookApp {
             let mut create_clicked = false;
             let mut cancel_clicked = false;
             egui::Window::new("Save Layout As")
-                .id(egui::Id::new("layout_save_as_modal"))
+                .id(egui::Id::unique("layout_save_as_modal"))
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
                 .resizable(false)
@@ -1110,7 +1111,7 @@ impl eframe::App for OrderBookApp {
             let mut rename_clicked = false;
             let mut cancel_clicked = false;
             egui::Window::new("Rename Layout")
-                .id(egui::Id::new("layout_rename_modal"))
+                .id(egui::Id::unique("layout_rename_modal"))
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
                 .resizable(false)
@@ -1163,7 +1164,7 @@ impl eframe::App for OrderBookApp {
                 .map(|profile| profile.name.as_str())
                 .unwrap_or(DEFAULT_LAYOUT_PROFILE_NAME);
             egui::Window::new("Delete Layout")
-                .id(egui::Id::new("layout_delete_modal"))
+                .id(egui::Id::unique("layout_delete_modal"))
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
                 .resizable(false)
@@ -1493,7 +1494,7 @@ impl eframe::App for OrderBookApp {
         }
 
         // Stats bar
-        egui::TopBottomPanel::top("stats_bar").show(ctx, |ui| {
+        egui::Panel::top("stats_bar").show(root_ui, |ui| {
             let spread = state.spread;
             let mid = state.mid_price;
             let spread_pct = if mid > 0.0 {
@@ -1552,10 +1553,10 @@ impl eframe::App for OrderBookApp {
 
         let mut dock_tree = std::mem::replace(
             &mut self.dock_tree,
-            egui_tiles::Tree::empty("workspace_tmp"),
+            egui_tiles::Tree::empty(egui::Id::unique("workspace_tmp")),
         );
         let mut tree_edited = false;
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(root_ui, |ui| {
             let mut renderer = AppPaneRenderer {
                 app: self,
                 state: &state,
