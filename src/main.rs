@@ -1,3 +1,4 @@
+mod heatmap_ring;
 mod micro;
 mod models;
 mod ui;
