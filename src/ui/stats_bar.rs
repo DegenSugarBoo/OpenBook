@@ -152,6 +152,46 @@ impl StatsBar {
                 m.ofi[0].ofi, m.ofi[1].ofi, m.ofi[1].events
             ));
 
+            if state.mark.ts_ms > 0 {
+                let rate = state.mark.funding_rate * 100.0;
+                let to_next = state.mark.next_funding_ms.saturating_sub(state.mark.ts_ms) / 1000;
+                chip(ui, "FUNDING", |ui| {
+                    mono(ui, &format!("{rate:+.4}%"), signed_color(rate, 0.01), 12.0);
+                    mono(
+                        ui,
+                        &format!("{:02}:{:02}", to_next / 3600, (to_next % 3600) / 60),
+                        LABEL,
+                        11.0,
+                    );
+                })
+                .on_hover_text(format!(
+                    "Funding rate for the current interval; longs pay shorts when positive.\n\
+                     Next funding in {}h {:02}m. Mark {} · index {} (basis {:+.1} bps).",
+                    to_next / 3600,
+                    (to_next % 3600) / 60,
+                    format_price(state.mark.mark_price, state.price_decimals),
+                    format_price(state.mark.index_price, state.price_decimals),
+                    if state.mark.index_price > 0.0 {
+                        (state.mark.mark_price / state.mark.index_price - 1.0) * 1e4
+                    } else {
+                        0.0
+                    }
+                ));
+            }
+
+            if state.oi_notional > 0.0 {
+                chip(ui, "OI", |ui| {
+                    mono(ui, &compact_notional(state.oi_notional), VALUE, 12.0);
+                    if let Some(d) = state.oi_delta_5m {
+                        mono(ui, &format!("{:+.2}%", d * 100.0), signed_color(d, 0.0005), 11.0);
+                    }
+                })
+                .on_hover_text(
+                    "Open interest valued at mark, polled every 10 s.\n\
+                     Change over 5 min: rising OI with price = new positions; falling = closing.",
+                );
+            }
+
             chip(ui, "LIQ 5m", |ui| {
                 let l = m.liq[1];
                 if l.count == 0 {
@@ -191,6 +231,16 @@ impl StatsBar {
 }
 
 fn chip(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    // A frame takes all the width it is offered, so the wrapped row can't
+    // see that it won't fit. Wrap by hand using the width it had last frame.
+    let width_id = ui.make_persistent_id(("stats_chip_w", label));
+    let last_w: f32 = ui.ctx().data(|d| d.get_temp(width_id)).unwrap_or(0.0);
+    // `available_width` reports the whole row inside a wrapped layout, so
+    // measure from the cursor to the panel's clip edge instead.
+    let room = ui.clip_rect().right() - 6.0 - ui.cursor().left();
+    if last_w > 0.0 && room < last_w && ui.cursor().left() > ui.max_rect().left() + 1.0 {
+        ui.end_row();
+    }
     let resp = egui::Frame::new()
         .fill(CHIP_BG)
         .corner_radius(6.0)
@@ -204,6 +254,7 @@ fn chip(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui)) -> egu
             });
         })
         .response;
+    ui.ctx().data_mut(|d| d.insert_temp(width_id, resp.rect.width()));
     resp.interact(Sense::hover())
 }
 

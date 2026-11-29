@@ -83,6 +83,28 @@ fn aggregate_ladder(
     }
 }
 
+/// Header text for the feed state.
+fn conn_label(state: &StateSnapshot) -> (egui::Color32, String) {
+    use crate::models::ConnState;
+    let amber = egui::Color32::from_rgb(251, 191, 36);
+    match &state.conn {
+        ConnState::Live => (egui::Color32::from_rgb(52, 211, 153), "● Live".into()),
+        ConnState::Connecting => (amber, "◌ Connecting".into()),
+        ConnState::Syncing => (amber, "◌ Syncing book".into()),
+        ConnState::Reconnecting { attempt, retry_at_ms } => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let secs = retry_at_ms.saturating_sub(now) as f64 / 1e3;
+            (amber, format!("↻ Reconnecting in {secs:.1}s (#{attempt})"))
+        }
+        ConnState::Stopped => (
+            egui::Color32::from_rgb(148, 156, 170),
+            format!("■ {}", state.status_msg),
+        ),
+    }
+}
+
 fn format_price(value: f64, decimals: usize) -> String {
     format!("{:.*}", decimals, value)
 }
@@ -143,7 +165,6 @@ pub struct OrderBookApp {
     ladder_view: ladder_view::LadderView,
     tape_view: tape_view::TapeView,
     // Heatmap state
-    desync_reconnect_deadline: Option<Instant>,
     last_interaction_time: Instant,
     /// Repaint-on-data hook handed to the network tasks.
     on_data: Option<crate::net::OnData>,
@@ -314,7 +335,6 @@ impl OrderBookApp {
             flow_view: flow_view::FlowView::new(),
             ladder_view: ladder_view::LadderView::new(),
             tape_view: tape_view::TapeView::new(),
-            desync_reconnect_deadline: None,
             last_interaction_time: Instant::now(),
             on_data: None,
         }
@@ -346,7 +366,6 @@ impl OrderBookApp {
         self.heatmap_view.reset();
         self.ladder_view.reset();
         self.tape_view.reset();
-        self.desync_reconnect_deadline = None;
 
         spawn_ws_task(
             symbol,
@@ -548,20 +567,6 @@ impl eframe::App for OrderBookApp {
             shared.clone_snapshot(self.impact_notional_usd)
         };
 
-        if !state.connected && state.status_msg.contains("Desynced") {
-            if let Some(deadline) = self.desync_reconnect_deadline {
-                if Instant::now() >= deadline {
-                    self.desync_reconnect_deadline = None;
-                    self.reconnect();
-                    return;
-                }
-            } else {
-                self.desync_reconnect_deadline = Some(Instant::now() + Duration::from_secs(1));
-            }
-        } else {
-            self.desync_reconnect_deadline = None;
-        }
-
         self.sync_profile_indices();
         if self.persist_layout_store_on_next_frame {
             if let Some(storage) = frame.storage_mut() {
@@ -732,15 +737,9 @@ impl eframe::App for OrderBookApp {
                 ui.separator();
 
                 // Connection status
-                let (status_color, status_icon) = if state.connected {
-                    (egui::Color32::from_rgb(50, 255, 100), "●")
-                } else {
-                    (egui::Color32::from_rgb(255, 200, 50), "◌")
-                };
-                ui.label(
-                    egui::RichText::new(format!("{} {}", status_icon, state.status_msg))
-                        .color(status_color),
-                );
+                let (status_color, status_text) = conn_label(&state);
+                ui.label(egui::RichText::new(status_text).color(status_color))
+                    .on_hover_text(state.status_msg.clone());
 
                 // Right-aligned info
                 let history_span_secs = state
@@ -1478,6 +1477,10 @@ pub struct StateSnapshot {
     pub tick_size: f64,
     pub price_decimals: usize,
     pub metrics: crate::metrics::MetricsSnapshot,
+    pub conn: crate::models::ConnState,
+    pub mark: crate::models::MarkInfo,
+    pub oi_notional: f64,
+    pub oi_delta_5m: Option<f64>,
 }
 
 impl SharedState {
@@ -1576,6 +1579,15 @@ impl SharedState {
             sell_impact,
             tick_size: self.tick_size,
             price_decimals: self.price_decimals,
+            conn: self.conn.clone(),
+            mark: self.mark.clone(),
+            oi_notional: self.oi.oi_notional,
+            // Relative 5-minute change of open interest.
+            oi_delta_5m: self
+                .oi
+                .oi_delta_5m()
+                .map(|d| d / (self.oi.oi_qty - d))
+                .filter(|r| r.is_finite()),
             metrics: self.metrics.snapshot(),
         }
     }

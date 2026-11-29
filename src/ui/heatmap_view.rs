@@ -327,6 +327,7 @@ impl HeatmapView {
         }
         if self.show_bubbles {
             self.draw_bubbles(&data_painter, &map, state, now);
+            draw_liquidations(&data_painter, &map, state);
         }
 
         // Live book profile strip.
@@ -799,6 +800,32 @@ fn draw_grid(painter: &egui::Painter, map: &Mapping, price_step: f64, time_step:
 }
 
 /// Best bid / best ask over time as step lines, extended live to "now".
+/// Forced liquidations as triangles: a liquidated long (forced sell) points
+/// down, a liquidated short points up. Area grows with notional.
+fn draw_liquidations(painter: &egui::Painter, map: &Mapping, state: &StateSnapshot) {
+    const LONG_LIQ: Color32 = Color32::from_rgb(232, 121, 249);
+    const SHORT_LIQ: Color32 = Color32::from_rgb(56, 189, 248);
+    for l in state.metrics.liquidations.iter() {
+        let t = l.ts_ms as f64;
+        if t < map.t0 || t > map.t1 || l.price < map.pmin || l.price > map.pmax {
+            continue;
+        }
+        let (x, y) = (map.x(t), map.y(l.price));
+        let r = (3.5 + (l.notional / 2_000.0).sqrt() as f32 * 0.6).min(16.0);
+        let (c, dir) = if l.is_long_liq { (LONG_LIQ, 1.0) } else { (SHORT_LIQ, -1.0) };
+        let pts = vec![
+            pos2(x - r, y - dir * r * 0.6),
+            pos2(x + r, y - dir * r * 0.6),
+            pos2(x, y + dir * r * 0.9),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            pts,
+            c.gamma_multiply(0.75),
+            Stroke::new(1.2, Color32::from_rgb(250, 250, 250).gamma_multiply(0.8)),
+        ));
+    }
+}
+
 fn draw_bbo(painter: &egui::Painter, map: &Mapping, state: &StateSnapshot, now: f64) {
     let slices = state.depth_slices.as_ref();
     let start = slices
