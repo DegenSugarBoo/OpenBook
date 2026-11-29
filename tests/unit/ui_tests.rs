@@ -1,5 +1,5 @@
 use super::{build_tape_rows, format_hms_millis, OrderBookApp};
-use crate::models::{DepthLevelDelta, DepthSide, DepthSlice, SharedState};
+use crate::models::{DepthSlice, SharedState};
 use eframe::egui;
 use ordered_float::OrderedFloat;
 use std::sync::Arc;
@@ -106,21 +106,9 @@ fn format_hms_millis_handles_boundaries() {
 #[test]
 fn nearest_depth_slice_index_picks_closest() {
     let slices = vec![
-        Arc::new(DepthSlice {
-            timestamp_ms: 1_000,
-            levels: Vec::new(),
-            bids_len: 0,
-        }),
-        Arc::new(DepthSlice {
-            timestamp_ms: 2_000,
-            levels: Vec::new(),
-            bids_len: 0,
-        }),
-        Arc::new(DepthSlice {
-            timestamp_ms: 4_000,
-            levels: Vec::new(),
-            bids_len: 0,
-        }),
+        Arc::new(DepthSlice::from_levels(1_000, &[], 0)),
+        Arc::new(DepthSlice::from_levels(2_000, &[], 0)),
+        Arc::new(DepthSlice::from_levels(4_000, &[], 0)),
     ];
 
     assert_eq!(
@@ -144,26 +132,10 @@ fn nearest_depth_slice_index_picks_closest() {
 #[test]
 fn build_slice_index_map_matches_binary_search() {
     let slices = vec![
-        Arc::new(DepthSlice {
-            timestamp_ms: 1_000,
-            levels: Vec::new(),
-            bids_len: 0,
-        }),
-        Arc::new(DepthSlice {
-            timestamp_ms: 2_000,
-            levels: Vec::new(),
-            bids_len: 0,
-        }),
-        Arc::new(DepthSlice {
-            timestamp_ms: 4_000,
-            levels: Vec::new(),
-            bids_len: 0,
-        }),
-        Arc::new(DepthSlice {
-            timestamp_ms: 8_000,
-            levels: Vec::new(),
-            bids_len: 0,
-        }),
+        Arc::new(DepthSlice::from_levels(1_000, &[], 0)),
+        Arc::new(DepthSlice::from_levels(2_000, &[], 0)),
+        Arc::new(DepthSlice::from_levels(4_000, &[], 0)),
+        Arc::new(DepthSlice::from_levels(8_000, &[], 0)),
     ];
     let img_width: usize = 17;
     let view_time_start = 750.0;
@@ -187,7 +159,7 @@ fn clone_snapshot_reuses_depth_slices_until_epoch_changes() {
     state.order_book.asks.insert(OrderedFloat(101.0), 3.0);
     state
         .depth_history
-        .reset_from_book(&state.order_book, 1_000, 1);
+        .reset_from_book(&state.order_book, 1_000);
     state.depth_history_epoch = 1;
 
     let snapshot_1 = state.clone_snapshot(1_000.0);
@@ -199,16 +171,9 @@ fn clone_snapshot_reuses_depth_slices_until_epoch_changes() {
     ));
 
     state.order_book.bids.insert(OrderedFloat(100.0), 7.0);
-    state.depth_history.push_event(
-        1_500,
-        2,
-        vec![DepthLevelDelta {
-            side: DepthSide::Bid,
-            price: 100.0,
-            qty: 7.0,
-        }],
-        &state.order_book,
-    );
+    assert!(state
+        .depth_history
+        .on_book_update(1_500, &state.order_book));
     state.depth_history_epoch = 2;
 
     let snapshot_3 = state.clone_snapshot(1_000.0);
@@ -281,30 +246,6 @@ fn is_live_time_view_uses_explicit_tolerance_ms() {
 }
 
 #[test]
-fn latest_trade_auto_center_price_returns_latest_when_live_follow() {
-    let price = OrderBookApp::latest_trade_auto_center_price(true, Some((2_500, 101.25_f64)));
-    assert_eq!(price, Some(101.25));
-}
-
-#[test]
-fn latest_trade_auto_center_price_returns_none_when_not_live_follow() {
-    let price = OrderBookApp::latest_trade_auto_center_price(false, Some((2_500, 101.25_f64)));
-    assert_eq!(price, None);
-}
-
-#[test]
-fn latest_trade_auto_center_price_returns_none_when_no_trades() {
-    let price = OrderBookApp::latest_trade_auto_center_price(true, None);
-    assert_eq!(price, None);
-}
-
-#[test]
-fn latest_trade_auto_center_price_returns_none_when_price_is_non_finite() {
-    let price = OrderBookApp::latest_trade_auto_center_price(true, Some((2_500, f64::NAN)));
-    assert_eq!(price, None);
-}
-
-#[test]
 fn pointer_y_fraction_filters_out_of_range_price() {
     assert_eq!(OrderBookApp::pointer_y_fraction(95.0, 100.0, 110.0), None);
     let inside = OrderBookApp::pointer_y_fraction(105.0, 100.0, 110.0);
@@ -336,21 +277,9 @@ fn split_heatmap_rects_preserves_dimensions() {
 #[test]
 fn depth_time_bounds_uses_latest_depth_timestamp_for_end() {
     let slices = vec![
-        Arc::new(DepthSlice {
-            timestamp_ms: 10_000,
-            levels: Vec::new(),
-            bids_len: 0,
-        }),
-        Arc::new(DepthSlice {
-            timestamp_ms: 10_500,
-            levels: Vec::new(),
-            bids_len: 0,
-        }),
-        Arc::new(DepthSlice {
-            timestamp_ms: 11_250,
-            levels: Vec::new(),
-            bids_len: 0,
-        }),
+        Arc::new(DepthSlice::from_levels(10_000, &[], 0)),
+        Arc::new(DepthSlice::from_levels(10_500, &[], 0)),
+        Arc::new(DepthSlice::from_levels(11_250, &[], 0)),
     ];
     let (start, end) = OrderBookApp::depth_time_bounds(&slices).expect("time bounds");
     assert_eq!(start, 10_000.0);
@@ -360,4 +289,19 @@ fn depth_time_bounds_uses_latest_depth_timestamp_for_end() {
 #[test]
 fn depth_time_bounds_returns_none_for_empty_input() {
     assert!(OrderBookApp::depth_time_bounds(&[]).is_none());
+}
+
+#[test]
+fn wheel_zoom_factor_is_proportional_and_symmetric() {
+    assert_close(OrderBookApp::wheel_zoom_factor(0.0), 1.0);
+    // Scrolling up zooms in, down zooms out.
+    assert!(OrderBookApp::wheel_zoom_factor(10.0) < 1.0);
+    assert!(OrderBookApp::wheel_zoom_factor(-10.0) > 1.0);
+    // Many small deltas compose to the same zoom as one large delta.
+    let small = OrderBookApp::wheel_zoom_factor(5.0).powi(10);
+    let large = OrderBookApp::wheel_zoom_factor(50.0);
+    assert!((small - large).abs() < 1e-9);
+    // In then out by the same amount returns to the start.
+    let round_trip = OrderBookApp::wheel_zoom_factor(30.0) * OrderBookApp::wheel_zoom_factor(-30.0);
+    assert!((round_trip - 1.0).abs() < 1e-12);
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::models::OrderBook;
+use ordered_float::OrderedFloat;
 
 fn assert_close(left: f64, right: f64, tol: f64) {
     assert!(
@@ -176,14 +177,16 @@ fn overfill_flag_when_fill_exceeds_walked_by_threshold() {
 
 #[test]
 fn history_retention_max_samples() {
-    let mut history = FillKillHistory::default();
-    history.max_samples = 5;
+    let mut history = FillKillHistory {
+        max_samples: 5,
+        ..Default::default()
+    };
     let book = make_book(&[(99.0, 1.0)], &[(100.0, 1.0)]);
 
-    for i in 0..20 {
+    for i in 0..20u64 {
         let ts = i * 1_000;
-        history.on_trade(&make_trade(ts, 100.0, 1.0, true), i as u64, 1.0, &book);
-        history.on_depth_epoch_advance(ts + 1, i as u64 + 1, 1.0);
+        history.on_trade(&make_trade(ts, 100.0, 1.0, true), i, 1.0, &book);
+        history.on_depth_epoch_advance(ts + 1, i + 1, 1.0);
     }
 
     assert_eq!(history.samples.len(), 5);

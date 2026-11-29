@@ -263,7 +263,7 @@ async fn ticker_ws_loop(
 
 fn apply_depth_update(state: &mut SharedState, update: &WsDepthUpdate) {
     let tick_size = state.tick_size;
-    let deltas = state.order_book.apply_update_with_deltas(update);
+    state.order_book.apply_update(update);
     state
         .order_book
         .prune_to_max_levels(ORDER_BOOK_MAX_LEVELS_PER_SIDE);
@@ -272,20 +272,14 @@ fn apply_depth_update(state: &mut SharedState, update: &WsDepthUpdate) {
         .micro_metrics
         .on_depth_epoch_advance(update.event_time, state.depth_epoch, tick_size);
 
-    // Push event into depth history immediately (event-driven, no 500ms sampling)
-    if !deltas.is_empty() {
-        let SharedState {
-            depth_history,
-            order_book,
-            depth_history_epoch,
-            ..
-        } = state;
-        depth_history.push_event(
-            update.event_time,
-            update.final_update_id,
-            deltas,
-            order_book,
-        );
+    // Sample one compact heatmap column per DEPTH_COLUMN_INTERVAL_MS.
+    let SharedState {
+        depth_history,
+        order_book,
+        depth_history_epoch,
+        ..
+    } = state;
+    if depth_history.on_book_update(update.event_time, order_book) {
         *depth_history_epoch = depth_history_epoch.wrapping_add(1);
     }
 }
@@ -508,14 +502,14 @@ async fn ws_loop(
         state.depth_history_epoch = 0;
         state.trade_epoch = 0;
         {
-            let now = current_time_ms_u64();
-            let uid = snapshot_update_id;
+            // Column timestamps are exchange event times, so seed on the exchange clock.
+            let now = (current_time_ms_u64() as i64 - clock_offset.unwrap_or(0)).max(0) as u64;
             let SharedState {
                 depth_history,
                 order_book,
                 ..
             } = &mut *state;
-            depth_history.reset_from_book(order_book, now, uid);
+            depth_history.reset_from_book(order_book, now);
         }
         state.micro_metrics.reset_fill_kill();
         state.sync_micro_epochs();
@@ -652,7 +646,6 @@ async fn ws_loop(
                 if state.trade_history.prune_now(now_ms) > 0 {
                     state.trade_epoch = state.trade_epoch.wrapping_add(1);
                 }
-                state.depth_history.prune(now_ms);
                 let depth_epoch = state.depth_epoch;
                 let tick_size = state.tick_size;
                 state

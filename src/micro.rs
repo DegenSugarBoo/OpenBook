@@ -1,6 +1,5 @@
 use crate::models::{OrderBook, Trade};
-use ordered_float::OrderedFloat;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 const FILL_KILL_MAX_SAMPLES: usize = 10_000;
 pub const ROLLING_WINDOW_MS: u64 = 180_000;
@@ -12,6 +11,10 @@ const RATIO_EPS: f64 = 1e-9;
 const SIGNED_LOG_RATIO_EPS: f64 = 1e-2;
 const SIGNED_LOG_RATIO_CLAMP: f64 = 3.0;
 const OVERFILL_THRESHOLD_MULTIPLIER: f64 = 1.02;
+/// Levels of the hit side kept as a burst's pre-trade book. A 100 ms burst walking
+/// further than this is vanishingly rare; the old code cloned the whole book
+/// (up to 6000 levels in two BTreeMaps) on every burst.
+const PRE_BOOK_MAX_LEVELS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RatioValue {
@@ -110,7 +113,9 @@ struct BurstState {
     direction: BurstDirection,
     worst_trade_price: f64,
     fill_qty: f64,
-    pre_book: OrderBook,
+    /// Hit side of the pre-trade book, ordered outward from the touch
+    /// (asks ascending for buys, bids descending for sells).
+    pre_levels: Vec<(f64, f64)>,
     epoch_id: u64,
 }
 
@@ -132,6 +137,8 @@ pub struct FillKillHistory {
     pub samples: VecDeque<FillKillSample>,
     pub max_samples: usize,
     active_burst: Option<BurstState>,
+    /// Buffer from the last flushed burst, reused to avoid an allocation per burst.
+    spare_levels: Vec<(f64, f64)>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -149,6 +156,7 @@ impl Default for FillKillHistory {
             samples: VecDeque::new(),
             max_samples: FILL_KILL_MAX_SAMPLES,
             active_burst: None,
+            spare_levels: Vec::new(),
         }
     }
 }
@@ -193,14 +201,7 @@ impl FillKillHistory {
             if flushed.is_none() {
                 flushed = self.flush_open_burst(tick_size);
             }
-            self.start_new_burst(
-                timestamp_ms,
-                price,
-                qty,
-                direction,
-                depth_epoch,
-                book.clone(),
-            );
+            self.start_new_burst(timestamp_ms, price, qty, direction, depth_epoch, book);
             return flushed;
         }
 
@@ -258,6 +259,7 @@ impl FillKillHistory {
     fn flush_open_burst(&mut self, tick_size: f64) -> Option<FillKillSample> {
         let burst = self.active_burst.take()?;
         let sample = build_fill_kill_sample(&burst, tick_size);
+        self.spare_levels = burst.pre_levels;
         self.push_sample(sample.clone());
         Some(sample)
     }
@@ -269,15 +271,32 @@ impl FillKillHistory {
         qty: f64,
         direction: BurstDirection,
         depth_epoch: u64,
-        pre_book: OrderBook,
+        book: &OrderBook,
     ) {
+        let mut pre_levels = std::mem::take(&mut self.spare_levels);
+        pre_levels.clear();
+        match direction {
+            BurstDirection::Buy => pre_levels.extend(
+                book.asks
+                    .iter()
+                    .take(PRE_BOOK_MAX_LEVELS)
+                    .map(|(p, &q)| (p.0, q)),
+            ),
+            BurstDirection::Sell => pre_levels.extend(
+                book.bids
+                    .iter()
+                    .rev()
+                    .take(PRE_BOOK_MAX_LEVELS)
+                    .map(|(p, &q)| (p.0, q)),
+            ),
+        }
         self.active_burst = Some(BurstState {
             start_timestamp_ms: timestamp_ms,
             last_trade_timestamp_ms: timestamp_ms,
             direction,
             worst_trade_price: price,
             fill_qty: qty,
-            pre_book,
+            pre_levels,
             epoch_id: depth_epoch,
         });
     }
@@ -481,7 +500,7 @@ impl MicroMetrics {
 fn build_fill_kill_sample(burst: &BurstState, tick_size: f64) -> FillKillSample {
     let fill_qty = sanitize_qty(burst.fill_qty);
 
-    let Some(touch_price) = touch_price(&burst.pre_book, burst.direction) else {
+    let Some(touch_price) = burst.pre_levels.first().map(|&(price, _)| price) else {
         return build_na_sample(burst.last_trade_timestamp_ms, fill_qty, burst.direction);
     };
     let Some(touch_idx) = price_to_tick_index(touch_price, tick_size) else {
@@ -495,14 +514,12 @@ fn build_fill_kill_sample(burst: &BurstState, tick_size: f64) -> FillKillSample 
     let upper_idx = touch_idx.max(worst_idx);
     let levels_moved = touch_idx.abs_diff(worst_idx);
 
-    let pre_resting_walked_qty = sanitize_qty(match burst.direction {
-        BurstDirection::Buy => {
-            sum_walked_qty(&burst.pre_book.asks, lower_idx, upper_idx, tick_size)
-        }
-        BurstDirection::Sell => {
-            sum_walked_qty(&burst.pre_book.bids, lower_idx, upper_idx, tick_size)
-        }
-    });
+    let pre_resting_walked_qty = sanitize_qty(sum_walked_qty(
+        &burst.pre_levels,
+        lower_idx,
+        upper_idx,
+        tick_size,
+    ));
 
     let kill_qty = (pre_resting_walked_qty - fill_qty).max(0.0);
     let ratio = compute_fill_kill_ratio(fill_qty, kill_qty);
@@ -552,25 +569,18 @@ fn normalize_non_negative(value: f64) -> f64 {
     }
 }
 
-fn touch_price(book: &OrderBook, direction: BurstDirection) -> Option<f64> {
-    match direction {
-        BurstDirection::Buy => book.best_ask().map(|(price, _)| price),
-        BurstDirection::Sell => book.best_bid().map(|(price, _)| price),
-    }
-}
-
 fn sum_walked_qty(
-    levels: &BTreeMap<OrderedFloat<f64>, f64>,
+    levels: &[(f64, f64)],
     lower_idx: i64,
     upper_idx: i64,
     tick_size: f64,
 ) -> f64 {
     let mut total = 0.0;
-    for (price, qty) in levels {
-        if !qty.is_finite() || *qty <= 0.0 {
+    for &(price, qty) in levels {
+        if !qty.is_finite() || qty <= 0.0 {
             continue;
         }
-        let Some(level_idx) = price_to_tick_index(price.0, tick_size) else {
+        let Some(level_idx) = price_to_tick_index(price, tick_size) else {
             continue;
         };
         if level_idx >= lower_idx && level_idx <= upper_idx {

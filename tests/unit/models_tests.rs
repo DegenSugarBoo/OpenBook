@@ -1,5 +1,5 @@
 use super::{
-    DepthLevelDelta, DepthSide, EventDepthHistory, MarketImpact, OrderBook, Trade, TradeHistory,
+    DepthColumnHistory, DepthSlice, MarketImpact, OrderBook, Trade, TradeHistory,
     HISTORY_MAX_AGE_MS,
 };
 use ordered_float::OrderedFloat;
@@ -159,175 +159,219 @@ fn rolling_tps_handles_dense_burst_with_decimal_result() {
     assert_close(tps, 3.7, 1e-12);
 }
 
-#[test]
-fn event_depth_history_push_and_prune_by_age() {
+fn book_with(bids: &[(f64, f64)], asks: &[(f64, f64)]) -> OrderBook {
     let mut book = OrderBook::new();
-    book.bids.insert(OrderedFloat(100.0), 1.0);
-    book.asks.insert(OrderedFloat(101.0), 1.0);
-
-    let mut history = EventDepthHistory::new();
-    history.reset_from_book(&book, 100_000, 1);
-
-    // Push deltas at various times
-    history.push_event(
-        200_000,
-        2,
-        vec![DepthLevelDelta {
-            side: DepthSide::Bid,
-            price: 99.0,
-            qty: 2.0,
-        }],
-        &book,
-    );
-    history.push_event(
-        350_000,
-        3,
-        vec![DepthLevelDelta {
-            side: DepthSide::Ask,
-            price: 102.0,
-            qty: 3.0,
-        }],
-        &book,
-    );
-
-    // Prune at 600_000 → cutoff = 420_000. Both deltas are old.
-    history.prune(600_000);
-
-    // All deltas are pruned under the 180s retention window.
-    assert!(history.deltas.is_empty());
-    // At least one checkpoint should remain (never drop the last one)
-    assert!(!history.checkpoints.is_empty());
+    for &(p, q) in bids {
+        book.bids.insert(OrderedFloat(p), q);
+    }
+    for &(p, q) in asks {
+        book.asks.insert(OrderedFloat(p), q);
+    }
+    book
 }
 
 #[test]
-fn event_depth_history_enforces_memory_cap() {
+fn depth_column_history_gates_on_interval() {
+    let book = book_with(&[(100.0, 1.0)], &[(101.0, 1.0)]);
+    let mut history = DepthColumnHistory::new();
+    history.reset_from_book(&book, 1_000);
+
+    assert!(!history.on_book_update(1_100, &book));
+    assert!(!history.on_book_update(1_249, &book));
+    assert_eq!(history.columns.len(), 1);
+
+    assert!(history.on_book_update(1_250, &book));
+    assert_eq!(history.columns.len(), 2);
+    // Interval is measured from the last column, not the first.
+    assert!(!history.on_book_update(1_400, &book));
+    assert!(history.on_book_update(1_500, &book));
+    assert_eq!(history.columns.len(), 3);
+    assert_eq!(history.time_range(), Some((1_000, 1_500)));
+}
+
+#[test]
+fn depth_column_history_first_update_on_empty_adds_column() {
+    let book = book_with(&[(100.0, 1.0)], &[]);
+    let mut history = DepthColumnHistory::new();
+    assert!(history.time_range().is_none());
+    assert!(history.on_book_update(5_000, &book));
+    assert_eq!(history.columns.len(), 1);
+}
+
+#[test]
+fn depth_column_history_prunes_by_age_keeping_newest() {
+    let book = book_with(&[(100.0, 1.0)], &[(101.0, 1.0)]);
+    let mut history = DepthColumnHistory::new();
+    history.reset_from_book(&book, 100_000);
+    assert!(history.on_book_update(200_000, &book));
+    assert!(history.on_book_update(350_000, &book));
+
+    // cutoff at 350_000 - 180_000 = 170_000: the 100_000 column is dropped.
+    let times: Vec<u64> = history.columns.iter().map(|c| c.timestamp_ms).collect();
+    assert_eq!(times, vec![200_000, 350_000]);
+
+    // Pruning past everything still keeps the newest column.
+    assert!(history.prune_before(10_000_000));
+    assert_eq!(history.columns.len(), 1);
+    assert_eq!(history.columns[0].timestamp_ms, 350_000);
+    assert!(!history.prune_before(10_000_000));
+}
+
+#[test]
+fn depth_column_history_reset_clears_old_columns() {
+    let book = book_with(&[(100.0, 1.0)], &[]);
+    let mut history = DepthColumnHistory::new();
+    history.reset_from_book(&book, 1_000);
+    history.on_book_update(2_000, &book);
+    history.on_book_update(3_000, &book);
+    assert_eq!(history.columns.len(), 3);
+
+    let new_book = book_with(&[(200.0, 5.0)], &[]);
+    history.reset_from_book(&new_book, 10_000);
+
+    assert_eq!(history.columns.len(), 1);
+    assert_eq!(history.columns[0].timestamp_ms, 10_000);
+    let levels: Vec<_> = history.columns[0].iter_levels().collect();
+    assert_eq!(levels, vec![(200.0, 5.0, true)]);
+}
+
+#[test]
+fn depth_column_captures_book_at_that_moment() {
+    let mut book = book_with(&[(100.0, 5.0)], &[(101.0, 3.0)]);
+    let mut history = DepthColumnHistory::new();
+    history.reset_from_book(&book, 1_000);
+
+    book.bids.insert(OrderedFloat(100.0), 10.0);
+    book.asks.insert(OrderedFloat(102.0), 4.0);
+    assert!(history.on_book_update(1_500, &book));
+
+    let first: Vec<_> = history.columns[0].iter_levels().collect();
+    assert_eq!(first, vec![(100.0, 5.0, true), (101.0, 3.0, false)]);
+
+    let second: Vec<_> = history.columns[1].iter_levels().collect();
+    assert_eq!(
+        second,
+        vec![(100.0, 10.0, true), (101.0, 3.0, false), (102.0, 4.0, false)]
+    );
+    assert_eq!(history.columns[1].bids_len, 1);
+}
+
+#[test]
+fn levels_in_range_returns_exact_levels_on_both_sides() {
+    let slice = DepthSlice::from_levels(
+        1_000,
+        &[
+            (98.0, 1.0),
+            (99.0, 2.0),
+            (100.0, 3.0),
+            (101.0, 4.0),
+            (102.0, 5.0),
+            (103.0, 6.0),
+        ],
+        3,
+    );
+    assert_eq!(slice.len(), 6);
+    assert!(!slice.is_empty());
+
+    let got: Vec<_> = slice.levels_in_range(99.0, 102.0).collect();
+    assert_eq!(
+        got,
+        vec![
+            (99.0, 2.0, true),
+            (100.0, 3.0, true),
+            (101.0, 4.0, false),
+            (102.0, 5.0, false),
+        ]
+    );
+
+    // Only bids / only asks.
+    let bids_only: Vec<_> = slice.levels_in_range(97.0, 100.4).collect();
+    assert_eq!(
+        bids_only,
+        vec![(98.0, 1.0, true), (99.0, 2.0, true), (100.0, 3.0, true)]
+    );
+    let asks_only: Vec<_> = slice.levels_in_range(100.6, 110.0).collect();
+    assert!(asks_only.iter().all(|l| !l.2));
+    assert_eq!(asks_only.len(), 3);
+
+    // Empty ranges.
+    assert_eq!(slice.levels_in_range(200.0, 300.0).count(), 0);
+    assert_eq!(slice.levels_in_range(0.0, 50.0).count(), 0);
+    assert_eq!(slice.levels_in_range(100.2, 100.8).count(), 0);
+    assert_eq!(slice.levels_in_range(102.0, 99.0).count(), 0);
+
+    // Covers everything.
+    let all: Vec<_> = slice.levels_in_range(f64::MIN, f64::MAX).collect();
+    let expected: Vec<_> = slice.iter_levels().collect();
+    assert_eq!(all, expected);
+    assert_eq!(all.iter().filter(|l| l.2).count(), 3);
+}
+
+#[test]
+fn levels_in_range_on_empty_slice_is_empty() {
+    let slice = DepthSlice::from_levels(1, &[], 0);
+    assert!(slice.is_empty());
+    assert_eq!(slice.levels_in_range(0.0, 1e9).count(), 0);
+    assert_eq!(slice.iter_levels().count(), 0);
+}
+
+#[test]
+fn depth_slice_f32_roundtrip_within_one_tick_for_btc_price() {
+    let tick = 0.1;
+    let bids: Vec<(f64, f64)> = (0..50)
+        .map(|i| (97_123.4 - (49 - i) as f64 * tick, 1.5 + i as f64))
+        .collect();
+    let asks: Vec<(f64, f64)> = (0..50)
+        .map(|i| (97_123.5 + i as f64 * tick, 2.5 + i as f64))
+        .collect();
+    let mut levels = bids.clone();
+    levels.extend(asks.iter().cloned());
+    let slice = DepthSlice::from_levels(1, &levels, bids.len());
+
+    for ((p, q, _), (ep, eq)) in slice.iter_levels().zip(levels.iter()) {
+        assert!((p - ep).abs() < tick, "price {p} vs {ep}");
+        assert_close(q, *eq, eq.abs() * 1e-6);
+    }
+}
+
+#[test]
+fn depth_slice_f32_roundtrip_for_tiny_price() {
+    let tick = 0.00000001;
+    let levels = [
+        (0.00001230, 100.0),
+        (0.00001234, 250.0),
+        (0.00001240, 75.0),
+        (0.00001250, 10.0),
+    ];
+    let slice = DepthSlice::from_levels(1, &levels, 2);
+    for ((p, _, _), (ep, _)) in slice.iter_levels().zip(levels.iter()) {
+        assert!((p - ep).abs() < tick, "price {p} vs {ep}");
+    }
+    // Range queries still discriminate at this scale.
+    let got: Vec<_> = slice.levels_in_range(0.00001233, 0.00001241).collect();
+    assert_eq!(got.len(), 2);
+    assert!(got[0].2 && !got[1].2);
+}
+
+#[test]
+fn depth_column_history_memory_is_bounded() {
     let mut book = OrderBook::new();
     for i in 0..500 {
-        book.bids.insert(OrderedFloat(100.0 + i as f64), 1000.0);
-        book.asks.insert(OrderedFloat(200.0 + i as f64), 1000.0);
+        book.bids.insert(OrderedFloat(100.0 - i as f64 * 0.1), 10.0);
+        book.asks.insert(OrderedFloat(100.1 + i as f64 * 0.1), 10.0);
     }
+    assert_eq!(book.bids.len() + book.asks.len(), 1000);
 
-    let mut history = EventDepthHistory::new();
-    history.max_bytes = 1024; // artificially low
-    history.reset_from_book(&book, 1_000, 1);
-
-    // Push many events to exceed budget
-    for i in 0..100 {
-        history.push_event(
-            2_000 + i * 100,
-            2 + i,
-            vec![DepthLevelDelta {
-                side: DepthSide::Bid,
-                price: 99.0,
-                qty: i as f64,
-            }],
-            &book,
-        );
+    let mut history = DepthColumnHistory::new();
+    history.reset_from_book(&book, 0);
+    let max_cols = (history.max_age_ms / history.interval_ms + 1) as usize;
+    for i in 1..10_000u64 {
+        history.on_book_update(i * 250, &book);
+        assert!(history.columns.len() <= max_cols);
     }
-
-    history.prune(100_000);
-
-    // After pruning under memory pressure, at least one checkpoint must remain
-    assert!(!history.checkpoints.is_empty());
-}
-
-#[test]
-fn delta_threshold_promotes_checkpoint() {
-    let mut book = OrderBook::new();
-    book.bids.insert(OrderedFloat(100.0), 1.0);
-    book.asks.insert(OrderedFloat(101.0), 1.0);
-
-    let mut history = EventDepthHistory::new();
-    history.reset_from_book(&book, 1_000, 1);
-    let initial_checkpoints = history.checkpoints.len();
-
-    // Push a delta event with changes >= threshold
-    let large_changes: Vec<DepthLevelDelta> = (0..super::DEPTH_DELTA_TO_CHECKPOINT_THRESHOLD)
-        .map(|i| DepthLevelDelta {
-            side: DepthSide::Bid,
-            price: 50.0 + i as f64 * 0.01,
-            qty: 1.0,
-        })
-        .collect();
-
-    history.push_event(2_000, 2, large_changes, &book);
-
-    // Should have added a checkpoint, not a delta
-    assert_eq!(history.checkpoints.len(), initial_checkpoints + 1);
-    // No new delta should have been added for this event
-    assert!(history.deltas.is_empty());
-}
-
-#[test]
-fn materialize_columns_replays_deltas_correctly() {
-    let mut book = OrderBook::new();
-    book.bids.insert(OrderedFloat(100.0), 5.0);
-    book.asks.insert(OrderedFloat(101.0), 3.0);
-
-    let mut history = EventDepthHistory::new();
-    history.reset_from_book(&book, 1_000, 1);
-
-    // Apply a delta that changes bid qty
-    book.bids.insert(OrderedFloat(100.0), 10.0);
-    history.push_event(
-        1_500,
-        2,
-        vec![DepthLevelDelta {
-            side: DepthSide::Bid,
-            price: 100.0,
-            qty: 10.0,
-        }],
-        &book,
-    );
-
-    let columns = history.materialize_columns(1_000, 2_000, 2);
-    assert_eq!(columns.len(), 2);
-
-    // First column at t=1000: bid qty should be 5.0
-    let col0 = &columns[0];
-    let bid_qty_0: f64 = col0.levels[..col0.bids_len]
-        .iter()
-        .find(|(p, _)| (*p - 100.0).abs() < 1e-9)
-        .map(|(_, q)| *q)
-        .unwrap_or(0.0);
-    assert_close(bid_qty_0, 5.0, 1e-9);
-
-    // Second column at t=1500: bid qty should be 10.0
-    let col1 = &columns[1];
-    let bid_qty_1: f64 = col1.levels[..col1.bids_len]
-        .iter()
-        .find(|(p, _)| (*p - 100.0).abs() < 1e-9)
-        .map(|(_, q)| *q)
-        .unwrap_or(0.0);
-    assert_close(bid_qty_1, 10.0, 1e-9);
-}
-
-#[test]
-fn reset_from_book_clears_old_state() {
-    let mut book = OrderBook::new();
-    book.bids.insert(OrderedFloat(100.0), 1.0);
-
-    let mut history = EventDepthHistory::new();
-    history.reset_from_book(&book, 1_000, 1);
-    history.push_event(
-        2_000,
-        2,
-        vec![DepthLevelDelta {
-            side: DepthSide::Bid,
-            price: 99.0,
-            qty: 2.0,
-        }],
-        &book,
-    );
-
-    // Reset should clear everything
-    let mut new_book = OrderBook::new();
-    new_book.bids.insert(OrderedFloat(200.0), 5.0);
-    history.reset_from_book(&new_book, 10_000, 100);
-
-    assert_eq!(history.checkpoints.len(), 1);
-    assert!(history.deltas.is_empty());
-    assert_eq!(history.checkpoints[0].timestamp_ms, 10_000);
+    assert!(history.columns.len() <= max_cols);
+    assert!(history.columns.len() > 1);
+    assert!(history.approx_bytes() <= max_cols * (1000 * 8 + 128));
 }
 
 #[test]

@@ -2,7 +2,7 @@ use crate::micro::{
     BurstDirection, CumulativeSample, FillKillKpis, FillKillSample, RatioValue, ROLLING_WINDOW_MS,
 };
 use crate::models::{
-    DepthCheckpoint, DepthDeltaEvent, DepthSlice, MarketImpact, PickerSharedState, PickerStatus,
+    DepthSlice, MarketImpact, PickerSharedState, PickerStatus,
     SharedState, HISTORY_MAX_AGE_MS,
 };
 use crate::workspace::{
@@ -2722,11 +2722,8 @@ impl OrderBookApp {
 
         let mut global_max_qty: f32 = 0.0;
         for (si, slice) in state.depth_slices.iter().enumerate() {
-            for (li, &(price, qty)) in slice.levels.iter().enumerate() {
+            for (price, qty, is_bid) in slice.levels_in_range(price_min, price_max) {
                 if qty < self.heatmap_min_qty {
-                    continue;
-                }
-                if price < price_min || price > price_max {
                     continue;
                 }
                 let frac = (price_max - price) / price_span;
@@ -2738,7 +2735,7 @@ impl OrderBookApp {
                         &mut self.heatmap_grid_ask_qty,
                         idx,
                         qty,
-                        li < slice.bids_len,
+                        is_bid,
                     );
                     global_max_qty = global_max_qty.max(total);
                 }
@@ -2784,7 +2781,7 @@ impl OrderBookApp {
         heatmap_h: f32,
         tick_size: f64,
     ) {
-        let zoom_factor = if scroll_delta > 0.0 { 0.9 } else { 1.1 };
+        let zoom_factor = Self::wheel_zoom_factor(scroll_delta);
         let min_range = tick_size * 5.0;
 
         if let Some(mouse_pos) = hover_pos {
@@ -2812,7 +2809,7 @@ impl OrderBookApp {
         data_rect: egui::Rect,
         total_span_secs: f64,
     ) {
-        let zoom_factor = if scroll_delta > 0.0 { 0.9 } else { 1.1 };
+        let zoom_factor = Self::wheel_zoom_factor(scroll_delta);
         let min_window_secs = 5.0_f64.min(total_span_secs);
         let max_window_secs = total_span_secs.max(min_window_secs);
         let current_window = if self.heatmap_time_window <= 0.0 {
@@ -2848,19 +2845,11 @@ impl OrderBookApp {
         total_time_end >= view_time_end && (total_time_end - view_time_end) <= tolerance_ms
     }
 
-    fn latest_trade_auto_center_price(
-        is_live_follow: bool,
-        latest_trade: Option<(u64, f64)>,
-    ) -> Option<f64> {
-        if !is_live_follow {
-            return None;
-        }
-        let (_, price) = latest_trade?;
-        if price.is_finite() {
-            Some(price)
-        } else {
-            None
-        }
+    /// Zoom multiplier for a wheel delta. Proportional to the delta, so the many
+    /// small per-frame deltas from smooth scrolling add up to the same total zoom
+    /// as one big step (the old fixed 0.9/1.1 per frame compounded wildly).
+    fn wheel_zoom_factor(scroll_delta: f32) -> f64 {
+        (-(scroll_delta as f64) * 0.004).exp().clamp(0.5, 2.0)
     }
 
     fn pointer_y_fraction(price: f64, price_min: f64, price_max: f64) -> Option<f32> {
@@ -2964,15 +2953,8 @@ impl OrderBookApp {
         };
         let is_live_follow = Self::is_live_time_view(view_time_end, total_time_end, 1.0);
         let latest_trade = Self::latest_trade_for_pointer(state.trades.as_ref());
-        // Trade-price auto-center only when NOT auto-centering on mid-price,
-        // to avoid a second source of center-price jumps that amplifies jitter.
-        if !self.heatmap_auto_center {
-            if let Some(latest_price) =
-                Self::latest_trade_auto_center_price(is_live_follow, latest_trade)
-            {
-                self.heatmap_price_center = latest_price;
-            }
-        }
+        // Once the user zooms or pans the price axis, auto-center is off and the
+        // view stays exactly where they put it (double-click / Re-center restores it).
 
         let render_key = HeatmapRenderKey {
             depth_history_epoch: state.depth_history_epoch,
@@ -3088,7 +3070,7 @@ impl OrderBookApp {
 
                 let hint_rect = egui::Rect::from_min_size(
                     egui::pos2(rect.left() + 6.0, rect.top() + 6.0),
-                    egui::vec2(185.0, 50.0),
+                    egui::vec2(235.0, 50.0),
                 );
                 ui.painter().rect_filled(
                     hint_rect,
@@ -3098,7 +3080,7 @@ impl OrderBookApp {
                 ui.painter().text(
                     egui::pos2(hint_rect.left() + 6.0, hint_rect.top() + 4.0),
                     egui::Align2::LEFT_TOP,
-                    "Wheel: Time Zoom\nWheel on Price Axis: Price Zoom\nDrag: Pan\nDouble-click: Re-center",
+                    "Wheel: Time Zoom\nWheel on Price Axis / Cmd+Wheel: Price Zoom\nDrag: Pan\nDouble-click: Re-center",
                     egui::FontId::monospace(9.0),
                     egui::Color32::from_rgb(170, 170, 170),
                 );
@@ -3186,14 +3168,33 @@ impl OrderBookApp {
                 }
 
                 // Handle zoom (scroll) and pan (drag)
-                let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
-                if response.hovered() && scroll_delta != 0.0 {
-                    self.apply_time_zoom_at_cursor(
-                        scroll_delta,
-                        response.hover_pos(),
-                        data_rect,
-                        total_span_secs,
-                    );
+                // Hit-test by pointer position, not `response.hovered()`: egui withholds
+                // hover when a nearby drag widget (e.g. the tile splitter) wins the hit test.
+                // Plain wheel = time zoom; Cmd/Ctrl or Shift + wheel = price zoom.
+                let (scroll_delta, price_modifier, pointer) = ui.input(|i| {
+                    (
+                        i.smooth_scroll_delta.y + i.smooth_scroll_delta.x,
+                        i.modifiers.command || i.modifiers.shift,
+                        i.pointer.hover_pos(),
+                    )
+                });
+                if scroll_delta != 0.0 && ui.rect_contains_pointer(rect) {
+                    if price_modifier {
+                        self.apply_price_zoom_at_cursor(
+                            scroll_delta,
+                            pointer,
+                            rect,
+                            heatmap_h,
+                            state.tick_size,
+                        );
+                    } else {
+                        self.apply_time_zoom_at_cursor(
+                            scroll_delta,
+                            pointer,
+                            data_rect,
+                            total_span_secs,
+                        );
+                    }
                 }
 
                 if response.dragged() {
@@ -3321,18 +3322,15 @@ impl OrderBookApp {
                     }
                 }
 
-                let y_axis_response = ui.allocate_rect(
-                    egui::Rect::from_min_size(
-                        axis_rect.min,
-                        egui::vec2(y_axis_w, heatmap_h),
-                    ),
-                    egui::Sense::hover(),
-                );
-                let y_axis_scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                if y_axis_response.hovered() && y_axis_scroll != 0.0 {
+                let y_axis_rect =
+                    egui::Rect::from_min_size(axis_rect.min, egui::vec2(y_axis_w, heatmap_h));
+                ui.allocate_rect(y_axis_rect, egui::Sense::hover());
+                let (y_axis_scroll, pointer) =
+                    ui.input(|i| (i.smooth_scroll_delta.y, i.pointer.hover_pos()));
+                if y_axis_scroll != 0.0 && ui.rect_contains_pointer(y_axis_rect) {
                     self.apply_price_zoom_at_cursor(
                         y_axis_scroll,
-                        y_axis_response.hover_pos(),
+                        pointer,
                         axis_rect,
                         heatmap_h,
                         state.tick_size,
@@ -3527,8 +3525,6 @@ pub struct StateSnapshot {
     pub book_bid_count: usize,
     pub book_ask_count: usize,
     pub trades: Arc<Vec<(u64, f64, f64, bool)>>, // (timestamp, price, qty, is_buy)
-    pub depth_checkpoints: Arc<Vec<Arc<DepthCheckpoint>>>,
-    pub depth_deltas: Arc<Vec<Arc<DepthDeltaEvent>>>,
     pub depth_slices: Arc<Vec<Arc<DepthSlice>>>,
     pub fill_kill_series: Arc<Vec<FillKillSample>>,
     pub cumulative_series: Arc<Vec<CumulativeSample>>,
@@ -3606,13 +3602,6 @@ impl SharedState {
             );
             self.snapshot_trade_epoch = self.trade_epoch;
         }
-        if self.snapshot_depth_history_epoch != self.depth_history_epoch {
-            self.snapshot_depth_checkpoints =
-                Arc::new(self.depth_history.checkpoints.iter().cloned().collect());
-            self.snapshot_depth_deltas =
-                Arc::new(self.depth_history.deltas.iter().cloned().collect());
-            self.snapshot_depth_history_epoch = self.depth_history_epoch;
-        }
         if self.snapshot_fill_kill_epoch != self.fill_kill_epoch {
             self.snapshot_fill_kill_series = Arc::new(
                 self.micro_metrics
@@ -3637,18 +3626,11 @@ impl SharedState {
         }
         let fill_kill_kpis = self.micro_metrics.kpi_snapshot();
 
-        // Materialize depth slices only when depth history has new data.
+        // Share the rolling heatmap columns only when a new one was recorded.
+        // This copies Arc pointers (cheap); the columns themselves are never rebuilt.
         if self.snapshot_depth_slices_epoch != self.depth_history_epoch {
-            self.snapshot_depth_slices = if let Some((start, end)) = self.depth_history.time_range()
-            {
-                let max_columns = 800; // matches img_w max in render_heatmap
-                Arc::new(
-                    self.depth_history
-                        .materialize_columns(start, end, max_columns),
-                )
-            } else {
-                Arc::new(Vec::new())
-            };
+            self.snapshot_depth_slices =
+                Arc::new(self.depth_history.columns.iter().cloned().collect());
             self.snapshot_depth_slices_epoch = self.depth_history_epoch;
         }
         let depth_slices = Arc::clone(&self.snapshot_depth_slices);
@@ -3670,8 +3652,6 @@ impl SharedState {
             book_bid_count: self.order_book.bids.len(),
             book_ask_count: self.order_book.asks.len(),
             trades: Arc::clone(&self.snapshot_trades),
-            depth_checkpoints: Arc::clone(&self.snapshot_depth_checkpoints),
-            depth_deltas: Arc::clone(&self.snapshot_depth_deltas),
             depth_slices,
             fill_kill_series: Arc::clone(&self.snapshot_fill_kill_series),
             cumulative_series: Arc::clone(&self.snapshot_cumulative_series),

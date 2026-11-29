@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 pub const HISTORY_MAX_AGE_MS: u64 = 180_000;
 pub const ORDER_BOOK_MAX_LEVELS_PER_SIDE: usize = 3000;
-pub const DEPTH_HISTORY_MAX_BYTES: usize = 160 * 1024 * 1024;
-pub const DEPTH_CHECKPOINT_INTERVAL_MS: u64 = 1_000;
-pub const DEPTH_DELTA_TO_CHECKPOINT_THRESHOLD: usize = 1_200;
+/// Spacing between heatmap columns. 180 s / 250 ms = 720 columns, about one per pixel
+/// at the heatmap's maximum texture width of 800.
+pub const DEPTH_COLUMN_INTERVAL_MS: u64 = 250;
 
 #[derive(Debug, Deserialize)]
 pub struct RestDepthResponse {
@@ -141,53 +141,6 @@ impl OrderBook {
         }
         self.last_update_id = update.final_update_id;
         self.last_event_time = update.event_time;
-    }
-
-    /// Apply update and return only real state changes as deltas (no-ops filtered).
-    pub fn apply_update_with_deltas(&mut self, update: &WsDepthUpdate) -> Vec<DepthLevelDelta> {
-        let mut deltas = Vec::new();
-
-        for bid in &update.bids {
-            if let (Ok(p), Ok(q)) = (bid[0].parse::<f64>(), bid[1].parse::<f64>()) {
-                let key = OrderedFloat(p);
-                let old_qty = self.bids.get(&key).copied().unwrap_or(0.0);
-                if (old_qty - q).abs() < 1e-15 {
-                    continue; // no-op
-                }
-                if q == 0.0 {
-                    self.bids.remove(&key);
-                } else {
-                    self.bids.insert(key, q);
-                }
-                deltas.push(DepthLevelDelta {
-                    side: DepthSide::Bid,
-                    price: p,
-                    qty: q,
-                });
-            }
-        }
-        for ask in &update.asks {
-            if let (Ok(p), Ok(q)) = (ask[0].parse::<f64>(), ask[1].parse::<f64>()) {
-                let key = OrderedFloat(p);
-                let old_qty = self.asks.get(&key).copied().unwrap_or(0.0);
-                if (old_qty - q).abs() < 1e-15 {
-                    continue; // no-op
-                }
-                if q == 0.0 {
-                    self.asks.remove(&key);
-                } else {
-                    self.asks.insert(key, q);
-                }
-                deltas.push(DepthLevelDelta {
-                    side: DepthSide::Ask,
-                    price: p,
-                    qty: q,
-                });
-            }
-        }
-        self.last_update_id = update.final_update_id;
-        self.last_event_time = update.event_time;
-        deltas
     }
 
     pub fn best_bid(&self) -> Option<(f64, f64)> {
@@ -327,321 +280,185 @@ impl OrderBook {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DepthSide {
-    Bid,
-    Ask,
-}
-
+/// A compact snapshot of the order book at one point in time (one heatmap column).
+///
+/// Prices are stored as `f32` offsets from `base_price` and quantities as `f32`,
+/// so a level costs 8 bytes instead of 16. Bids come first, then asks; each side
+/// stays sorted by ascending price, which lets range queries use binary search.
 #[derive(Clone, Debug)]
-pub struct DepthLevelDelta {
-    pub side: DepthSide,
-    pub price: f64,
-    pub qty: f64, // 0 => delete
-}
-
-#[derive(Clone, Debug)]
-pub struct DepthDeltaEvent {
+pub struct DepthSlice {
     pub timestamp_ms: u64,
-    pub update_id: u64,
-    pub changes: Vec<DepthLevelDelta>,
-}
-
-#[derive(Clone, Debug)]
-pub struct DepthCheckpoint {
-    pub timestamp_ms: u64,
-    pub update_id: u64,
-    pub levels: Vec<(f64, f64)>, // bids first, then asks
+    pub base_price: f64,
+    levels: Vec<(f32, f32)>,
     pub bids_len: usize,
 }
 
-impl DepthCheckpoint {
-    fn estimated_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.levels.len() * std::mem::size_of::<(f64, f64)>()
-    }
-}
-
-impl DepthDeltaEvent {
-    fn estimated_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.changes.len() * std::mem::size_of::<DepthLevelDelta>()
-    }
-}
-
-pub struct EventDepthHistory {
-    pub checkpoints: VecDeque<Arc<DepthCheckpoint>>,
-    pub deltas: VecDeque<Arc<DepthDeltaEvent>>,
-    pub max_age_ms: u64,
-    pub target_checkpoint_interval_ms: u64,
-    pub approx_bytes: usize,
-    pub max_bytes: usize,
-    pub last_checkpoint_ms: u64,
-}
-
-impl EventDepthHistory {
-    pub fn new() -> Self {
+impl DepthSlice {
+    /// Build a slice from absolute `(price, qty)` levels (bids first, then asks,
+    /// each side sorted by ascending price).
+    pub fn from_levels(timestamp_ms: u64, levels: &[(f64, f64)], bids_len: usize) -> Self {
+        let bids_len = bids_len.min(levels.len());
+        let base_price = Self::pick_base(
+            levels[..bids_len].last().map(|l| l.0),
+            levels[bids_len..].first().map(|l| l.0),
+        );
+        let levels = levels
+            .iter()
+            .map(|&(p, q)| ((p - base_price) as f32, q as f32))
+            .collect();
         Self {
-            checkpoints: VecDeque::new(),
-            deltas: VecDeque::new(),
-            max_age_ms: HISTORY_MAX_AGE_MS,
-            target_checkpoint_interval_ms: DEPTH_CHECKPOINT_INTERVAL_MS,
-            approx_bytes: 0,
-            max_bytes: DEPTH_HISTORY_MAX_BYTES,
-            last_checkpoint_ms: 0,
-        }
-    }
-
-    pub fn reset_from_book(&mut self, book: &OrderBook, timestamp_ms: u64, update_id: u64) {
-        self.checkpoints.clear();
-        self.deltas.clear();
-        self.approx_bytes = 0;
-        self.last_checkpoint_ms = 0;
-        self.push_checkpoint_from_book(book, timestamp_ms, update_id);
-    }
-
-    fn push_checkpoint_from_book(&mut self, book: &OrderBook, timestamp_ms: u64, update_id: u64) {
-        let mut levels = Vec::with_capacity(book.bids.len() + book.asks.len());
-        for (price, &qty) in &book.bids {
-            levels.push((price.0, qty));
-        }
-        let bids_len = levels.len();
-        for (price, &qty) in &book.asks {
-            levels.push((price.0, qty));
-        }
-        let cp = Arc::new(DepthCheckpoint {
             timestamp_ms,
-            update_id,
+            base_price,
             levels,
             bids_len,
-        });
-        self.approx_bytes += cp.estimated_bytes();
-        self.checkpoints.push_back(cp);
-        self.last_checkpoint_ms = timestamp_ms;
-    }
-
-    pub fn push_event(
-        &mut self,
-        timestamp_ms: u64,
-        update_id: u64,
-        changes: Vec<DepthLevelDelta>,
-        book: &OrderBook,
-    ) {
-        // Clamp timestamp to avoid regression
-        let ts = if let Some(last) = self.last_event_timestamp() {
-            timestamp_ms.max(last)
-        } else {
-            timestamp_ms
-        };
-
-        // Large delta bursts → promote to checkpoint
-        if changes.len() >= DEPTH_DELTA_TO_CHECKPOINT_THRESHOLD {
-            self.push_checkpoint_from_book(book, ts, update_id);
-            return;
-        }
-
-        let delta = Arc::new(DepthDeltaEvent {
-            timestamp_ms: ts,
-            update_id,
-            changes,
-        });
-        self.approx_bytes += delta.estimated_bytes();
-        self.deltas.push_back(delta);
-
-        // Periodic checkpoint
-        if ts.saturating_sub(self.last_checkpoint_ms) >= self.target_checkpoint_interval_ms {
-            self.push_checkpoint_from_book(book, ts, update_id);
         }
     }
 
-    fn last_event_timestamp(&self) -> Option<u64> {
-        let last_cp = self.checkpoints.back().map(|c| c.timestamp_ms);
-        let last_delta = self.deltas.back().map(|d| d.timestamp_ms);
-        match (last_cp, last_delta) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+    fn from_book(timestamp_ms: u64, book: &OrderBook) -> Self {
+        let base_price = Self::pick_base(
+            book.best_bid().map(|(p, _)| p),
+            book.best_ask().map(|(p, _)| p),
+        );
+        let mut levels = Vec::with_capacity(book.bids.len() + book.asks.len());
+        levels.extend(
+            book.bids
+                .iter()
+                .map(|(p, &q)| ((p.0 - base_price) as f32, q as f32)),
+        );
+        let bids_len = levels.len();
+        levels.extend(
+            book.asks
+                .iter()
+                .map(|(p, &q)| ((p.0 - base_price) as f32, q as f32)),
+        );
+        Self {
+            timestamp_ms,
+            base_price,
+            levels,
+            bids_len,
         }
     }
 
-    pub fn prune(&mut self, now_ms: u64) {
-        let cutoff = now_ms.saturating_sub(self.max_age_ms);
-
-        // Drop deltas older than cutoff
-        while let Some(d) = self.deltas.front() {
-            if d.timestamp_ms < cutoff {
-                self.approx_bytes = self.approx_bytes.saturating_sub(d.estimated_bytes());
-                self.deltas.pop_front();
-            } else {
-                break;
-            }
-        }
-
-        // Drop checkpoints older than cutoff, but keep at least one
-        while self.checkpoints.len() > 1 {
-            if self.checkpoints[0].timestamp_ms < cutoff {
-                let cp = self.checkpoints.pop_front().unwrap();
-                self.approx_bytes = self.approx_bytes.saturating_sub(cp.estimated_bytes());
-            } else {
-                break;
-            }
-        }
-
-        // Memory pressure: drop oldest deltas, then oldest checkpoints (keep >=1)
-        while self.approx_bytes > self.max_bytes {
-            if let Some(d) = self.deltas.pop_front() {
-                self.approx_bytes = self.approx_bytes.saturating_sub(d.estimated_bytes());
-            } else if self.checkpoints.len() > 1 {
-                let cp = self.checkpoints.pop_front().unwrap();
-                self.approx_bytes = self.approx_bytes.saturating_sub(cp.estimated_bytes());
-            } else {
-                break;
-            }
+    fn pick_base(best_bid: Option<f64>, best_ask: Option<f64>) -> f64 {
+        match (best_bid, best_ask) {
+            (Some(b), Some(a)) => (b + a) / 2.0,
+            (Some(b), None) => b,
+            (None, Some(a)) => a,
+            (None, None) => 0.0,
         }
     }
 
-    /// Reconstruct depth columns for the heatmap by replaying deltas over checkpoints.
-    /// Returns a Vec of DepthSlice, one per output column, evenly spaced between start_ms..end_ms.
-    pub fn materialize_columns(
+    pub fn len(&self) -> usize {
+        self.levels.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.levels.is_empty()
+    }
+
+    /// All levels as `(price, qty, is_bid)`.
+    pub fn iter_levels(&self) -> impl Iterator<Item = (f64, f64, bool)> + '_ {
+        let base = self.base_price;
+        let bids_len = self.bids_len;
+        self.levels
+            .iter()
+            .enumerate()
+            .map(move |(i, &(off, q))| (base + off as f64, q as f64, i < bids_len))
+    }
+
+    /// Levels whose price lies in `[price_min, price_max]`, as `(price, qty, is_bid)`.
+    /// Uses binary search on each side, so cost is proportional to the levels returned.
+    pub fn levels_in_range(
         &self,
-        start_ms: u64,
-        end_ms: u64,
-        max_columns: usize,
-    ) -> Vec<Arc<DepthSlice>> {
-        if max_columns == 0 || self.checkpoints.is_empty() || end_ms <= start_ms {
-            return Vec::new();
-        }
-
-        // Build target timestamps for each column
-        let span = end_ms - start_ms;
-        let col_count = max_columns.min(span as usize);
-        if col_count == 0 {
-            return Vec::new();
-        }
-        let step = span as f64 / col_count as f64;
-        let target_timestamps: Vec<u64> = (0..col_count)
-            .map(|i| start_ms + (i as f64 * step) as u64)
-            .collect();
-
-        // Find the latest checkpoint at or before the first target timestamp
-        let first_ts = target_timestamps[0];
-        let cp_idx = match self
-            .checkpoints
-            .binary_search_by_key(&first_ts, |c| c.timestamp_ms)
-        {
-            Ok(i) => i,
-            Err(0) => 0,
-            Err(i) => i - 1,
+        price_min: f64,
+        price_max: f64,
+    ) -> impl Iterator<Item = (f64, f64, bool)> + '_ {
+        let base = self.base_price;
+        let lo = (price_min - base) as f32;
+        let hi = (price_max - base) as f32;
+        let (bids, asks) = self.levels.split_at(self.bids_len);
+        let side_range = |side: &[(f32, f32)]| {
+            let start = side.partition_point(|l| l.0 < lo);
+            let end = side.partition_point(|l| l.0 <= hi);
+            start..end.max(start)
         };
+        let bid_range = side_range(bids);
+        let ask_range = side_range(asks);
+        bids[bid_range]
+            .iter()
+            .map(move |&(off, q)| (base + off as f64, q as f64, true))
+            .chain(
+                asks[ask_range]
+                    .iter()
+                    .map(move |&(off, q)| (base + off as f64, q as f64, false)),
+            )
+    }
 
-        let base_cp = &self.checkpoints[cp_idx];
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.levels.capacity() * std::mem::size_of::<(f32, f32)>()
+    }
+}
 
-        // Build working book from checkpoint
-        let mut working_bids: BTreeMap<OrderedFloat<f64>, f64> = BTreeMap::new();
-        let mut working_asks: BTreeMap<OrderedFloat<f64>, f64> = BTreeMap::new();
-        for &(price, qty) in &base_cp.levels[..base_cp.bids_len] {
-            working_bids.insert(OrderedFloat(price), qty);
+/// Rolling heatmap history: one compact book snapshot every `interval_ms`,
+/// kept for `max_age_ms`. Memory is bounded by
+/// `(max_age_ms / interval_ms) * levels_per_book * 8 bytes`
+/// (about 35 MB worst case at the defaults with a 6000-level book).
+pub struct DepthColumnHistory {
+    pub columns: VecDeque<Arc<DepthSlice>>,
+    pub max_age_ms: u64,
+    pub interval_ms: u64,
+}
+
+impl DepthColumnHistory {
+    pub fn new() -> Self {
+        Self {
+            columns: VecDeque::new(),
+            max_age_ms: HISTORY_MAX_AGE_MS,
+            interval_ms: DEPTH_COLUMN_INTERVAL_MS,
         }
-        for &(price, qty) in &base_cp.levels[base_cp.bids_len..] {
-            working_asks.insert(OrderedFloat(price), qty);
+    }
+
+    pub fn reset_from_book(&mut self, book: &OrderBook, timestamp_ms: u64) {
+        self.columns = VecDeque::new();
+        self.columns
+            .push_back(Arc::new(DepthSlice::from_book(timestamp_ms, book)));
+    }
+
+    /// Record the book if at least `interval_ms` has passed since the last column.
+    /// Returns true if a column was added.
+    pub fn on_book_update(&mut self, timestamp_ms: u64, book: &OrderBook) -> bool {
+        if let Some(last) = self.columns.back() {
+            if timestamp_ms < last.timestamp_ms.saturating_add(self.interval_ms) {
+                return false;
+            }
         }
+        self.columns
+            .push_back(Arc::new(DepthSlice::from_book(timestamp_ms, book)));
+        self.prune_before(timestamp_ms.saturating_sub(self.max_age_ms));
+        true
+    }
 
-        // Collect deltas in the range [base_cp.timestamp_ms .. end_ms]
-        let delta_start_idx = match self
-            .deltas
-            .binary_search_by_key(&base_cp.timestamp_ms, |d| d.timestamp_ms)
-        {
-            Ok(i) => i,
-            Err(i) => i,
-        };
-
-        // Also apply any checkpoints between base_cp and first_ts (they may have
-        // different state), but the monotonic sweep below handles this naturally
-        // since checkpoints are also snapshotted from the same book.
-
-        let mut delta_cursor = delta_start_idx;
-        let mut cp_cursor = cp_idx + 1;
-        let mut columns = Vec::with_capacity(col_count);
-
-        for &target_ts in &target_timestamps {
-            // Apply deltas up to target_ts
-            while delta_cursor < self.deltas.len() {
-                let d = &self.deltas[delta_cursor];
-                if d.timestamp_ms > target_ts {
-                    break;
-                }
-                for change in &d.changes {
-                    let key = OrderedFloat(change.price);
-                    match change.side {
-                        DepthSide::Bid => {
-                            if change.qty == 0.0 {
-                                working_bids.remove(&key);
-                            } else {
-                                working_bids.insert(key, change.qty);
-                            }
-                        }
-                        DepthSide::Ask => {
-                            if change.qty == 0.0 {
-                                working_asks.remove(&key);
-                            } else {
-                                working_asks.insert(key, change.qty);
-                            }
-                        }
-                    }
-                }
-                delta_cursor += 1;
-            }
-
-            // Also apply any checkpoint that's newer and <= target_ts
-            // (this handles the case where a checkpoint was emitted mid-stream)
-            while cp_cursor < self.checkpoints.len()
-                && self.checkpoints[cp_cursor].timestamp_ms <= target_ts
-            {
-                let cp = &self.checkpoints[cp_cursor];
-                working_bids.clear();
-                working_asks.clear();
-                for &(price, qty) in &cp.levels[..cp.bids_len] {
-                    working_bids.insert(OrderedFloat(price), qty);
-                }
-                for &(price, qty) in &cp.levels[cp.bids_len..] {
-                    working_asks.insert(OrderedFloat(price), qty);
-                }
-                cp_cursor += 1;
-            }
-
-            // Snapshot current state
-            let mut levels = Vec::with_capacity(working_bids.len() + working_asks.len());
-            for (&price, &qty) in &working_bids {
-                levels.push((price.0, qty));
-            }
-            let bids_len = levels.len();
-            for (&price, &qty) in &working_asks {
-                levels.push((price.0, qty));
-            }
-
-            columns.push(Arc::new(DepthSlice {
-                timestamp_ms: target_ts,
-                levels,
-                bids_len,
-            }));
+    /// Drop columns older than `cutoff_ms`, always keeping the newest one.
+    pub fn prune_before(&mut self, cutoff_ms: u64) -> bool {
+        let initial = self.columns.len();
+        while self.columns.len() > 1 && self.columns[0].timestamp_ms < cutoff_ms {
+            self.columns.pop_front();
         }
+        let cap = self.columns.capacity();
+        if cap > 64 && cap > self.columns.len() * 2 {
+            self.columns.shrink_to(self.columns.len() * 3 / 2);
+        }
+        self.columns.len() != initial
+    }
 
-        columns
+    pub fn approx_bytes(&self) -> usize {
+        self.columns.iter().map(|c| c.estimated_bytes()).sum()
     }
 
     pub fn time_range(&self) -> Option<(u64, u64)> {
-        let earliest = self
-            .checkpoints
-            .front()
-            .map(|c| c.timestamp_ms)
-            .unwrap_or(u64::MAX);
-        let latest_cp = self.checkpoints.back().map(|c| c.timestamp_ms).unwrap_or(0);
-        let latest_delta = self.deltas.back().map(|d| d.timestamp_ms).unwrap_or(0);
-        let latest = latest_cp.max(latest_delta);
-        if latest >= earliest {
-            Some((earliest, latest))
-        } else {
-            None
-        }
+        let first = self.columns.front()?.timestamp_ms;
+        let last = self.columns.back()?.timestamp_ms;
+        Some((first, last))
     }
 }
 
@@ -765,19 +582,11 @@ impl TradeHistory {
     }
 }
 
-/// A single snapshot of the order book at a point in time.
-#[derive(Clone)]
-pub struct DepthSlice {
-    pub timestamp_ms: u64,
-    pub levels: Vec<(f64, f64)>, // bids first, then asks; each side remains price-sorted
-    pub bids_len: usize,
-}
-
 /// Shared state between the async WS task and the GUI thread.
 pub struct SharedState {
     pub order_book: OrderBook,
     pub trade_history: TradeHistory,
-    pub depth_history: EventDepthHistory,
+    pub depth_history: DepthColumnHistory,
     pub depth_epoch: u64,
     pub depth_history_epoch: u64,
     pub trade_epoch: u64,
@@ -785,15 +594,12 @@ pub struct SharedState {
     pub cumulative_epoch: u64,
     pub micro_metrics: MicroMetrics,
     pub snapshot_trade_epoch: u64,
-    pub snapshot_depth_history_epoch: u64,
     pub snapshot_fill_kill_epoch: u64,
     pub snapshot_cumulative_epoch: u64,
     pub snapshot_book_epoch: u64,
     pub snapshot_bids: Arc<Vec<(f64, f64)>>,
     pub snapshot_asks: Arc<Vec<(f64, f64)>>,
     pub snapshot_trades: Arc<Vec<(u64, f64, f64, bool)>>,
-    pub snapshot_depth_checkpoints: Arc<Vec<Arc<DepthCheckpoint>>>,
-    pub snapshot_depth_deltas: Arc<Vec<Arc<DepthDeltaEvent>>>,
     pub snapshot_depth_slices: Arc<Vec<Arc<DepthSlice>>>,
     pub snapshot_fill_kill_series: Arc<Vec<FillKillSample>>,
     pub snapshot_cumulative_series: Arc<Vec<CumulativeSample>>,
@@ -810,7 +616,7 @@ impl SharedState {
         Self {
             order_book: OrderBook::new(),
             trade_history: TradeHistory::new(HISTORY_MAX_AGE_MS),
-            depth_history: EventDepthHistory::new(),
+            depth_history: DepthColumnHistory::new(),
             depth_epoch: 0,
             depth_history_epoch: 0,
             trade_epoch: 0,
@@ -818,15 +624,12 @@ impl SharedState {
             cumulative_epoch: 0,
             micro_metrics: MicroMetrics::default(),
             snapshot_trade_epoch: u64::MAX,
-            snapshot_depth_history_epoch: u64::MAX,
             snapshot_fill_kill_epoch: u64::MAX,
             snapshot_cumulative_epoch: u64::MAX,
             snapshot_book_epoch: u64::MAX,
             snapshot_bids: Arc::new(Vec::new()),
             snapshot_asks: Arc::new(Vec::new()),
             snapshot_trades: Arc::new(Vec::new()),
-            snapshot_depth_checkpoints: Arc::new(Vec::new()),
-            snapshot_depth_deltas: Arc::new(Vec::new()),
             snapshot_depth_slices: Arc::new(Vec::new()),
             snapshot_fill_kill_series: Arc::new(Vec::new()),
             snapshot_cumulative_series: Arc::new(Vec::new()),
