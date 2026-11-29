@@ -1,123 +1,175 @@
-# OpenBook : Real-Time Crypto Order Book GUI
+# OpenBook: a real-time order book viewer for Binance futures
 
-A high-performance, Rust desktop app for visualizing **Binance Futures** market microstructure in real time. It streams live depth + trade data, renders a Bookmap-style depth heatmap, and includes dockable analytics panes for order flow and execution impact.
+OpenBook is a native desktop app, written in pure Rust, for reading **Binance USDT-M futures** market microstructure live.
 
-![Preview of the app showing the heatmap, order book, trade tape, and market impact panes](assets/preview.png)
+- It streams depth, trades, liquidations, mark price and funding.
+- It draws a Bookmap-style liquidity heatmap that scrolls and zooms at your display's refresh rate.
+- Around the heatmap sit a painted price ladder, a sweep-grouped tape and order-flow analytics.
 
----
+It needs no GPU shaders or web stack. The whole UI is [egui](https://github.com/emilk/egui) meshes and one texture, so it runs on any machine with a window system: macOS, Linux and Windows.
 
-## Features
+![OpenBook: heatmap, ladder, tape, flow and impact panes](assets/preview.png)
 
-- **Real-time Binance Futures streaming** via WebSocket (`@depth@100ms`, `@aggTrade`)
-- **Order book sync engine** with REST snapshot + contiguous diff-depth update handling
-- **Bookmap-style depth heatmap** with event-driven history replay (checkpoint + delta model)
-- **Live trade tape** with side coloring, min-notional filter, and adjustable row cap
-- **Market impact estimator** for configurable notional and buy/sell side
-- **Fill:Kill analytics** pane with event chart, cumulative chart, ratio states, and overfill highlighting
-- **Dockable multi-pane workspace** (Heatmap, Order Book, Market Impact, Fill:Kill, Trades Tape)
-- **Layout profiles** with save/load/save-as/rename/delete and automatic migration from legacy layout formats
-- **Symbol picker** with searchable USDT perpetual catalog + live 24h mini-ticker data
-- **Adaptive rendering cadence** (higher FPS during interaction, lower FPS when idle)
-- **Performance overlay** for frame timing and heatmap rebuild metrics
+## Highlights
 
-## Getting Started
+- **Heatmap**
+  - **Speed:** history lives in a ring texture on a fixed price grid. Each 100 ms book update buckets one column and uploads a 1-pixel strip. Zooming and panning only move texture coordinates. A frame costs 0.02 ms where the old renderer took 7 ms (see [benchmarks](docs/BENCHMARKS.md)).
+  - **Motion:** zoom and pan ease and stay anchored under the cursor. Scrolling is continuous and runs on an estimate of the exchange clock.
+  - **Colour:** the colour scale is percentile-based (p99.5 ceiling, log curve around the median), so one huge wall doesn't wash out everything else. A contrast slider sets the curve.
+  - **Overlays:**
+    - trade bubbles sized by notional against the visible p90, with same-side prints merged;
+    - best bid/ask step lines;
+    - a live book profile;
+    - **liquidation markers**;
+    - **market impact on the price axis**: how far a market order of your size would sweep.
+- **Price ladder**
+  - Painted, not built from widgets. Rows fill the pane and group by 1 to 250 ticks.
+  - Bars ease; levels flash when they grow or shrink; walls are outlined; cumulative depth is shaded behind the bars.
+  - Hovering a level shows the size, average fill and slippage of sweeping to it.
+- **Sweep-grouped tape**
+  - Prints from one taker order (same side and timestamp) collapse into one row showing VWAP and how many levels it walked.
+  - "Big" and "whale" thresholds adapt to the symbol (p90 and p99 of recent rows).
+  - Rows are virtualised.
+- **Flow pane** (replaces the old Fill:Kill ratio)
+  - Every taker burst is classified against the book before and after it:
+    - **Absorbed**: liquidity refilled.
+    - **Sweep**: the book was eaten.
+    - **Vacuum**: liquidity was pulled ahead of the order.
+  - Shows a fill-share KPI, a CVD chart with a price overlay, and a sweep timeline.
+- **Stats strip**
+  - mid, with a tick flash;
+  - spread in ticks and bps;
+  - microprice − mid;
+  - ±10 bp book imbalance;
+  - CVD over 1 minute, with a sparkline;
+  - real trades per second (counting every fill, not every aggregate) and buy share;
+  - normalised OFI;
+  - funding rate with countdown and mark − index basis;
+  - open interest with its 5-minute change;
+  - liquidations;
+  - feed latency, p50 and p95.
+- **Feed**
+  - One select-loop task per connection.
+  - A tested depth-sync state machine handles bridging the snapshot, gaps, duplicates and out-of-order updates. A gap resyncs in place without reconnecting.
+  - Reconnects use jittered backoff; time is resynced every minute.
+  - REST weight is about 7 per minute in steady state.
+  - The UI is woken by data, not by polling.
+- **Workspace**
+  - Dockable panes (`egui_tiles`) and layout profiles.
+  - Symbol picker over every USDT perpetual, with live 24 h tickers.
 
-### Prerequisites
+## Getting started
 
-- [Rust](https://rustup.rs/) (stable toolchain)
-- Desktop environment capable of running native `eframe` windows (macOS/Linux/Windows)
-
-### Build & Run
+You need [Rust](https://rustup.rs/). The repository pins its toolchain in `rust-toolchain.toml`.
 
 ```bash
-# Clone the repo
-git clone https://github.com/<your-username>/cli_ob.git
-cd cli_ob
-
-# Build (release mode recommended)
-cargo build --release
-
-# Run
+git clone https://github.com/DegenSugarBoo/OpenBook.git
+cd OpenBook
 cargo run --release
 ```
 
-### Dev Commands
+It connects to `btcusdt` on startup. Use the symbol picker in the header to switch symbols.
 
-```bash
-# Compile check
-cargo check
-
-# Lint (warnings denied)
-cargo clippy -- -D warnings
-
-# Format
-cargo fmt
-
-# Tests
-cargo test
-```
-
-On startup, the app auto-connects to `btcusdt` and opens the default workspace layout.
+On Linux you need the usual windowing libraries (X11 or Wayland, plus `libxkbcommon`). Any GPU, or software rendering, that wgpu supports will do.
 
 ## Controls
 
-| Area | Interaction |
-|-----|--------|
-| Header | Enter symbol in picker, then `Connect` |
-| Symbol picker | `ArrowUp` / `ArrowDown` navigate, `Enter` select/connect, `Esc` close |
-| Layout menu | Toggle pane visibility, save/load layout profiles, reset layout |
-| Heatmap | Mouse wheel zoom (price/time), drag pan, double-click reset view |
-| Trades tape | Configure row cap and minimum notional filter |
-| Market impact | Edit notional and switch Buy/Sell side |
+### Heatmap
+
+| Input | Action |
+|---|---|
+| Wheel | Time zoom, anchored at the cursor |
+| ⌘/⇧ + wheel, or wheel on the price axis | Price zoom |
+| Drag | Pan; dragging back to the right edge snaps to live |
+| Drag an axis | Stretch that axis |
+| Double-click or `L` | Back to live |
+| `Space` | Pause or resume |
+| `=` / `-` | Time zoom in / out |
+| `[` / `]` | Lower / raise contrast |
+| `T` `B` `I` `K` | Toggle trades, BBO, impact, book profile |
+
+The `ⓘ` icon in the heatmap toolbar lists all of these.
+
+### Other panes
+
+| Pane | Controls |
+|---|---|
+| Ladder | Group buttons choose ticks per row; Σ toggles cumulative depth |
+| Tape | Group sweeps toggle; optional minimum $ filter (applied after grouping) |
+| Flow | Show or hide Normal bursts; minimum $ |
+| Market impact | Order size in $ and side; the result is also drawn on the heatmap's price axis |
+| Symbol picker | ↑ ↓ to move, Enter to connect, Esc to close |
 
 ## Architecture
 
 ```
 src/
-├── main.rs       # Entry point + WS orchestration + snapshot sync + reconnect logic
-├── models.rs     # Core data models (OrderBook, trade/depth history, shared state, WS/REST types)
-├── ui.rs         # egui/eframe UI, pane rendering, heatmap image build, snapshot cloning
-├── micro.rs      # Fill:Kill burst logic, rolling KPIs, cumulative series math
-└── workspace.rs  # Dock layout tree, pane definitions, profile persistence + migration
+├── main.rs            entry point and wiring
+├── net/               Binance connectivity
+│   ├── session.rs     one select! loop per connection: sockets, resync, timers, backoff
+│   ├── depth_sync.rs  pure snapshot/diff bridging state machine (unit-tested)
+│   ├── binance.rs     endpoints and typed stream decoding
+│   ├── http.rs        shared REST client: snapshot, open interest, time, exchangeInfo
+│   └── tickers.rs     symbol catalog and miniTicker feed
+├── models.rs          order book, trade and depth history, SharedState, ConnState
+├── metrics.rs         CVD, OFI, microprice, band depth, flow, liquidations, latency
+├── micro.rs           sweep engine: burst detection and absorbed/sweep/vacuum classification
+├── heatmap_ring.rs    ring texture renderer: bucketing, colour scale, strip uploads, mesh
+├── workspace.rs       dock tree, pane kinds, layout profile persistence
+├── ui.rs              app shell, header, panes, snapshot
+└── ui/
+    ├── heatmap_view.rs   heatmap interaction, overlays, axes, crosshair
+    ├── ladder_view.rs    painted price ladder
+    ├── tape_view.rs      sweep-grouped time and sales
+    ├── flow_view.rs      sweep regimes, CVD chart, sweep timeline
+    ├── stats_bar.rs      metric chips
+    └── frame_probe.rs    OPENBOOK_FRAME_STATS timing
 ```
 
-### Data Flow
+**Data flow.**
 
+1. Network tasks on a small shared tokio runtime update `SharedState` behind a mutex.
+2. They wake the UI at most once every 8 ms.
+3. Each frame, the UI takes a cheap snapshot. Book and trade vectors are shared through `Arc` and rebuilt only when their epoch changes.
+4. Each pane renders from that snapshot.
+
+The heatmap keeps its own GPU texture and only ever uploads new columns.
+
+More detail in the docs:
+
+- [docs/REVAMP.md](docs/REVAMP.md): design notes.
+- [docs/SURVEY.md](docs/SURVEY.md): what other order book tools do.
+- [docs/METRICS_AUDIT.md](docs/METRICS_AUDIT.md): how each metric is defined.
+
+## Performance
+
+These figures are from an Apple M4 on live BTCUSDT. Full method and numbers are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+| | |
+|---|---|
+| Frame rate while live | 60 fps, one dropped frame in 200 s |
+| CPU per frame | 4.2 ms p50, 5.3 ms p99 |
+| Heatmap zoom frame | 0.021 ms, was 6.9 ms |
+| Memory | ~200 MB, flat; was ~700 MB and growing |
+
+Measure it yourself:
+
+```bash
+OPENBOOK_FRAME_STATS=1 cargo run --release                  # live frame stats every 10 s
+cargo test --release heatmap_ring::bench -- --ignored --nocapture   # renderer microbenchmark
 ```
-Binance WS/REST ──► background tokio runtime (std::thread)
-                       │
-                       ├─ depth updates ─► order book apply + depth event history
-                       ├─ agg trades   ─► trade history + micro metrics (Fill:Kill)
-                       └─ miniTicker   ─► symbol picker live catalog rows
 
-UI thread (egui) ──► clone_snapshot() ──► pane rendering + heatmap texture updates
+## Development
+
+```bash
+cargo test                          # unit tests
+cargo test -- --ignored live_       # live tests against Binance (network)
+cargo clippy --all-targets -- -D warnings
+cargo fmt
 ```
 
-1. **Connection task (`spawn_ws_task`)** connects to Binance depth/trade streams.
-2. **Snapshot sync** fetches REST depth snapshot, bridges buffered WS diffs, then enforces contiguous updates.
-3. **State updates** mutate `SharedState` (`OrderBook`, `EventDepthHistory`, `TradeHistory`, `MicroMetrics`) behind `Arc<Mutex<_>>`.
-4. **UI frame loop** clones immutable snapshot data and renders panes; heatmap texture rebuilds only when render inputs change.
+CI runs fmt, clippy and tests on Linux, macOS and Windows.
 
-## Dependencies
-
-| Crate | Purpose |
-|-------|---------|
-| `eframe` / `egui` | Native GUI framework and rendering |
-| `egui_tiles` | Dockable pane layout/workspace management |
-| `tokio` | Async runtime for WS/HTTP background tasks |
-| `tokio-tungstenite` | WebSocket connectivity |
-| `reqwest` | Binance REST API calls (snapshot, exchange info, time, ticker snapshot) |
-| `serde` / `serde_json` | JSON deserialization |
-| `ordered-float` | Ordered `f64` keys for `BTreeMap` price levels |
-| `futures-util` | Stream utilities |
-| `dhat` (optional feature) | Heap profiling support |
-
-## Known Issues
-
-- Advanced zoom/pan ergonomics can still be improved for dense books.
-- Hover detail and visual ergonomics are still being iterated.
-- Memory bloat issues still persist,on active markets memory usage climbs to ~600MB on my device
-- Depth updated sometimes lag when a burst order appears,which I really cant help with cause trades data is realtime,while depth data has a 100ms update interval
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+[MIT](LICENSE)
