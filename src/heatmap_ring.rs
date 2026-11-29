@@ -42,7 +42,7 @@ const RESCALE_TOLERANCE: f32 = 0.15;
 /// Cells at or above this percentile of non-empty cells render at full brightness.
 const CEILING_PERCENTILE: f64 = 0.995;
 /// Sample at most this many cells when estimating percentiles.
-const PERCENTILE_SAMPLES: usize = 200_000;
+const PERCENTILE_SAMPLES: usize = 40_000;
 const LUT_N: usize = 256;
 
 pub const HEATMAP_BG: Color32 = Color32::from_rgb(13, 17, 23);
@@ -228,11 +228,49 @@ impl HeatRing {
         self.dirty_slots.clear();
         self.regrids += 1;
         let skip = slices.len().saturating_sub(self.cols);
-        for slice in &slices[skip..] {
-            self.ingest(slice);
+        let slices = &slices[skip..];
+        let geo = self.geometry();
+        let rows = self.rows;
+
+        // Columns are independent: bucket them across cores.
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8)
+            .min(slices.len().div_ceil(32).max(1));
+        let per = slices.len().div_ceil(threads).max(1);
+        let cells = &mut self.cells[..slices.len() * rows];
+        std::thread::scope(|scope| {
+            for (cell_chunk, slice_chunk) in cells.chunks_mut(per * rows).zip(slices.chunks(per)) {
+                let geo = &geo;
+                scope.spawn(move || {
+                    let mut scratch = vec![(0.0_f32, 0.0_f32); rows];
+                    for (col, slice) in cell_chunk.chunks_mut(rows).zip(slice_chunk) {
+                        bucket_column(geo, slice, col, &mut scratch);
+                    }
+                });
+            }
+        });
+        for (slot, slice) in slices.iter().enumerate() {
+            self.meta.push_back(ColMeta {
+                ts: slice.timestamp_ms,
+                slot,
+            });
         }
+        self.next_slot = slices.len() % self.cols;
         self.rescale(true);
         self.full_dirty = true;
+    }
+
+    fn geometry(&self) -> Geometry {
+        let (lo, hi) = self.grid_bounds();
+        Geometry {
+            top: self.top,
+            inv_bucket: 1.0 / self.bucket,
+            rows: self.rows,
+            min_qty: self.min_qty,
+            lo,
+            hi,
+        }
     }
 
     fn ingest(&mut self, slice: &DepthSlice) {
@@ -242,28 +280,14 @@ impl HeatRing {
         let slot = self.next_slot;
         self.next_slot = (self.next_slot + 1) % self.cols;
 
-        self.scratch.fill((0.0, 0.0));
-        let (lo, hi) = self.grid_bounds();
-        for (price, qty, is_bid) in slice.levels_in_range(lo, hi) {
-            if qty < self.min_qty {
-                continue;
-            }
-            if let Some(row) = self.row_of(price) {
-                let acc = &mut self.scratch[row];
-                if is_bid {
-                    acc.0 += qty as f32;
-                } else {
-                    acc.1 += qty as f32;
-                }
-            }
-        }
+        let geo = self.geometry();
         let base = slot * self.rows;
-        let mut col_max = 0.0_f32;
-        for (cell, &(bid, ask)) in self.cells[base..base + self.rows].iter_mut().zip(&self.scratch) {
-            let total = bid + ask;
-            col_max = col_max.max(total);
-            *cell = if bid >= ask { total } else { -total };
-        }
+        let col_max = bucket_column(
+            &geo,
+            slice,
+            &mut self.cells[base..base + self.rows],
+            &mut self.scratch,
+        );
 
         self.meta.push_back(ColMeta {
             ts: slice.timestamp_ms,
@@ -466,6 +490,43 @@ impl HeatRing {
         let c = self.cells[self.meta[idx].slot * self.rows + row];
         (c != 0.0).then(|| (self.row_price(row), c.abs() as f64, c > 0.0))
     }
+}
+
+/// Grid geometry needed to bucket a column, copied out so worker threads can use it.
+struct Geometry {
+    top: f64,
+    inv_bucket: f64,
+    rows: usize,
+    min_qty: f64,
+    lo: f64,
+    hi: f64,
+}
+
+/// Bucket one depth column into `out` (signed: + bid-dominated, − ask). Returns the column max.
+fn bucket_column(geo: &Geometry, slice: &DepthSlice, out: &mut [f32], scratch: &mut [(f32, f32)]) -> f32 {
+    scratch.fill((0.0, 0.0));
+    for (price, qty, is_bid) in slice.levels_in_range(geo.lo, geo.hi) {
+        if qty < geo.min_qty {
+            continue;
+        }
+        let r = ((geo.top - price) * geo.inv_bucket).round();
+        if r < 0.0 || r as usize >= geo.rows {
+            continue;
+        }
+        let acc = &mut scratch[r as usize];
+        if is_bid {
+            acc.0 += qty as f32;
+        } else {
+            acc.1 += qty as f32;
+        }
+    }
+    let mut col_max = 0.0_f32;
+    for (cell, &(bid, ask)) in out.iter_mut().zip(scratch.iter()) {
+        let total = bid + ask;
+        col_max = col_max.max(total);
+        *cell = if bid >= ask { total } else { -total };
+    }
+    col_max
 }
 
 /// Median and [`CEILING_PERCENTILE`] of `sample` (reordered in place).
