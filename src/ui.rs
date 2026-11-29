@@ -229,6 +229,8 @@ pub struct OrderBookApp {
     // Heatmap state
     desync_reconnect_deadline: Option<Instant>,
     last_interaction_time: Instant,
+    /// Repaint-on-data hook handed to the network tasks.
+    on_data: Option<crate::net::OnData>,
 }
 
 struct AppPaneRenderer<'a> {
@@ -315,14 +317,23 @@ impl OrderBookApp {
         }
 
         // Start WS immediately
+        let on_data: crate::net::OnData = Arc::new({
+            let c = cc.egui_ctx.clone();
+            move || c.request_repaint()
+        });
         spawn_ws_task(
             default_symbol.clone(),
             Arc::clone(&shared),
             Arc::clone(&shutdown_flag),
+            Some(Arc::clone(&on_data)),
         );
-        spawn_ticker_task(Arc::clone(&picker_state), Arc::clone(&ticker_shutdown));
+        spawn_ticker_task(
+            Arc::clone(&picker_state),
+            Arc::clone(&ticker_shutdown),
+            Some(Arc::clone(&on_data)),
+        );
 
-        Self::from_parts(
+        let mut app = Self::from_parts(
             shared,
             shutdown_flag,
             picker_state,
@@ -332,7 +343,9 @@ impl OrderBookApp {
             layout_store,
             active_profile_idx,
             persist_layout_store_on_next_frame,
-        )
+        );
+        app.on_data = Some(on_data);
+        app
     }
 
     /// Builds the app around already-created shared state, without touching the
@@ -393,6 +406,7 @@ impl OrderBookApp {
             heatmap_view: heatmap_view::HeatmapView::new(),
             desync_reconnect_deadline: None,
             last_interaction_time: Instant::now(),
+            on_data: None,
         }
     }
 
@@ -430,6 +444,7 @@ impl OrderBookApp {
             symbol,
             Arc::clone(&self.shared),
             Arc::clone(&self.shutdown_flag),
+            self.on_data.clone(),
         );
     }
 
@@ -1404,7 +1419,6 @@ impl eframe::App for OrderBookApp {
         if tree_edited {
             self.layout_dirty = true;
         }
-
     }
 }
 

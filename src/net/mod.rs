@@ -1,0 +1,212 @@
+//! Network layer: Binance USD-M futures market data.
+//!
+//! * `binance`    URLs and wire decoding (typed, single pass)
+//! * `depth_sync` pure snapshot/diff state machine
+//! * `http`       shared `reqwest::Client` and REST calls
+//! * `session`    per-symbol task: connect, sync, run, reconnect with backoff
+//! * `tickers`    picker feed (`!miniTicker@arr` plus catalog)
+//!
+//! All sessions run as tasks on one process-wide tokio runtime.
+
+pub mod binance;
+pub mod depth_sync;
+pub mod http;
+pub mod session;
+pub mod tickers;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::models::{PickerSharedState, SharedState};
+
+/// Callback invoked (throttled) when new data was applied, so the UI can
+/// repaint on data instead of on a timer.
+pub type OnData = Arc<dyn Fn() + Send + Sync>;
+
+/// Minimum spacing between `OnData` calls.
+pub const WAKE_MIN_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Reconnect delay bounds.
+pub const BACKOFF_MIN_MS: u64 = 500;
+pub const BACKOFF_MAX_MS: u64 = 15_000;
+
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// The shared networking runtime (created on first use).
+pub fn runtime() -> &'static tokio::runtime::Runtime {
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("openbook-net")
+            .enable_all()
+            .build()
+            .expect("failed to create tokio runtime")
+    })
+}
+
+/// Cooperative shutdown signal. Either a watch channel (preferred; wakes the
+/// session immediately) or a legacy `AtomicBool` that is checked every 100 ms.
+#[derive(Clone)]
+pub struct Shutdown(ShutdownInner);
+
+#[derive(Clone)]
+enum ShutdownInner {
+    Watch(tokio::sync::watch::Receiver<bool>),
+    Flag(Arc<AtomicBool>),
+}
+
+/// Owner side of a [`Shutdown`] watch signal. Dropping it also shuts down.
+#[allow(dead_code)]
+pub struct ShutdownHandle(tokio::sync::watch::Sender<bool>);
+
+#[allow(dead_code)]
+impl ShutdownHandle {
+    pub fn new() -> (Self, Shutdown) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        (Self(tx), Shutdown(ShutdownInner::Watch(rx)))
+    }
+
+    pub fn trigger(&self) {
+        let _ = self.0.send(true);
+    }
+
+    pub fn subscribe(&self) -> Shutdown {
+        Shutdown(ShutdownInner::Watch(self.0.subscribe()))
+    }
+}
+
+impl From<Arc<AtomicBool>> for Shutdown {
+    fn from(flag: Arc<AtomicBool>) -> Self {
+        Shutdown(ShutdownInner::Flag(flag))
+    }
+}
+
+impl Shutdown {
+    pub fn is_set(&self) -> bool {
+        match &self.0 {
+            ShutdownInner::Watch(rx) => *rx.borrow(),
+            ShutdownInner::Flag(f) => f.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Resolves once shutdown was requested (cancel-safe).
+    pub async fn wait(&self) {
+        match &self.0 {
+            ShutdownInner::Watch(rx) => {
+                let mut rx = rx.clone();
+                // Err means the sender was dropped: treat as shutdown.
+                let _ = rx.wait_for(|v| *v).await;
+            }
+            ShutdownInner::Flag(f) => {
+                while !f.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+}
+
+/// Throttled UI wake-up: at most one `OnData` call per `WAKE_MIN_INTERVAL`.
+/// Calls dropped by the throttle are remembered and delivered by `flush`.
+pub struct Wake {
+    cb: Option<OnData>,
+    last: Option<Instant>,
+    dirty: bool,
+}
+
+impl Wake {
+    pub fn new(cb: Option<OnData>) -> Self {
+        Self {
+            cb,
+            last: None,
+            dirty: false,
+        }
+    }
+
+    /// New data was applied.
+    pub fn data(&mut self) {
+        self.dirty = true;
+        self.fire_at(Instant::now());
+    }
+
+    /// Deliver a throttled-away wake-up (call from a periodic tick).
+    pub fn flush(&mut self) {
+        if self.dirty {
+            self.fire_at(Instant::now());
+        }
+    }
+
+    /// Returns true when the callback ran.
+    pub fn fire_at(&mut self, now: Instant) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        if let Some(last) = self.last {
+            if now.saturating_duration_since(last) < WAKE_MIN_INTERVAL {
+                return false;
+            }
+        }
+        self.dirty = false;
+        self.last = Some(now);
+        if let Some(cb) = &self.cb {
+            cb();
+        }
+        true
+    }
+}
+
+/// Reconnect delay for the given attempt (1-based). Exponential from 0.5 s,
+/// capped at 15 s. `jitter` in `[0,1]` adds up to 25% before the cap.
+pub fn backoff_ms(attempt: u32, jitter: f64) -> u64 {
+    let exp = attempt.saturating_sub(1).min(16);
+    let base = BACKOFF_MIN_MS.saturating_mul(1u64 << exp);
+    let jittered = (base as f64 * (1.0 + 0.25 * jitter.clamp(0.0, 1.0))) as u64;
+    jittered.clamp(BACKOFF_MIN_MS, BACKOFF_MAX_MS)
+}
+
+/// Cheap xorshift jitter in `[0,1)`; no `rand` dependency needed.
+pub fn jitter() -> f64 {
+    static STATE: AtomicU64 = AtomicU64::new(0);
+    let mut x = STATE.load(Ordering::Relaxed);
+    if x == 0 {
+        x = http::now_ms().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    STATE.store(x, Ordering::Relaxed);
+    (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Poison-tolerant lock: a panic on another thread must not take the UI down.
+pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Spawn the market-data session for `symbol` on the shared runtime. It runs
+/// (reconnecting forever) until `shutdown` fires. `on_data` is invoked,
+/// throttled, whenever depth or trade data was applied.
+pub fn spawn_ws_task(
+    symbol: String,
+    shared: Arc<Mutex<SharedState>>,
+    shutdown: impl Into<Shutdown>,
+    on_data: Option<OnData>,
+) {
+    let shutdown = shutdown.into();
+    runtime().spawn(session::run_session(symbol, shared, shutdown, on_data));
+}
+
+/// Spawn the symbol-picker ticker feed on the shared runtime.
+pub fn spawn_ticker_task(
+    picker_state: Arc<Mutex<PickerSharedState>>,
+    shutdown: impl Into<Shutdown>,
+    on_data: Option<OnData>,
+) {
+    let shutdown = shutdown.into();
+    runtime().spawn(tickers::run_ticker_session(picker_state, shutdown, on_data));
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/net_tests.rs"]
+mod tests;
