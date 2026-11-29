@@ -472,40 +472,6 @@ impl DepthColumnHistory {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
-pub struct WsAggTrade {
-    #[serde(rename = "p")]
-    pub price: String,
-    #[serde(rename = "q")]
-    pub quantity: String,
-    #[serde(rename = "T")]
-    pub trade_time: u64,
-    #[serde(rename = "m")]
-    pub is_buyer_maker: bool,
-    /// First and last underlying trade ids merged into this aggTrade.
-    #[serde(rename = "f")]
-    pub first_trade_id: u64,
-    #[serde(rename = "l")]
-    pub last_trade_id: u64,
-}
-
-/// Binance Futures mini-ticker WS payload.
-/// Stream: wss://fstream.binance.com/stream?streams=!miniTicker@arr
-/// Each message is a JSON array of these objects.
-#[derive(Debug, Deserialize)]
-pub struct WsMiniTicker {
-    #[serde(rename = "E")]
-    pub event_time: u64,
-    #[serde(rename = "s")]
-    pub symbol: String,
-    #[serde(rename = "c")]
-    pub close_price: String,
-    #[serde(rename = "o")]
-    pub open_price: String,
-    #[serde(rename = "q")]
-    pub quote_volume: String,
-}
-
 #[derive(Clone, Debug)]
 pub struct Trade {
     pub timestamp_ms: u64,
@@ -586,6 +552,75 @@ impl TradeHistory {
     }
 }
 
+/// Connection lifecycle of the market-data session (owned by `net::session`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ConnState {
+    /// Opening the WebSocket connections.
+    #[default]
+    Connecting,
+    /// Connected; buffering diffs and bridging the REST snapshot.
+    Syncing,
+    /// Book is synced and diffs are applied contiguously.
+    Live,
+    /// Waiting to retry. `retry_at_ms` is local unix time in milliseconds.
+    Reconnecting { attempt: u32, retry_at_ms: u64 },
+    /// Shut down (symbol switch, app exit or unknown symbol).
+    Stopped,
+}
+
+/// Latest `<symbol>@markPrice@1s` payload.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MarkInfo {
+    pub mark_price: f64,
+    pub index_price: f64,
+    pub funding_rate: f64,
+    pub next_funding_ms: u64,
+    pub ts_ms: u64,
+}
+
+/// Open-interest history window kept in memory.
+pub const OI_SERIES_MAX_AGE_MS: u64 = 3_600_000;
+
+/// Open interest polled over REST (`/fapi/v1/openInterest`).
+#[derive(Clone, Debug, Default)]
+pub struct OiInfo {
+    /// Open interest in contracts (base-asset quantity).
+    pub oi_qty: f64,
+    /// `oi_qty` valued at the mark price (or book mid when no mark yet).
+    pub oi_notional: f64,
+    pub ts_ms: u64,
+    /// `(ts_ms, oi_qty)` samples, capped to the last hour.
+    pub series: VecDeque<(u64, f64)>,
+}
+
+impl OiInfo {
+    pub fn push(&mut self, ts_ms: u64, qty: f64, ref_price: f64) {
+        self.oi_qty = qty;
+        self.oi_notional = qty * ref_price;
+        self.ts_ms = ts_ms;
+        if let Some(&(last_ts, _)) = self.series.back() {
+            if ts_ms <= last_ts {
+                return;
+            }
+        }
+        self.series.push_back((ts_ms, qty));
+        let cutoff = ts_ms.saturating_sub(OI_SERIES_MAX_AGE_MS);
+        while self.series.front().is_some_and(|&(t, _)| t < cutoff) {
+            self.series.pop_front();
+        }
+    }
+
+    /// Change in open interest (contracts) over the last 5 minutes, measured
+    /// against the newest sample at least 5 minutes old. `None` until the
+    /// series spans that long.
+    pub fn oi_delta_5m(&self) -> Option<f64> {
+        let &(now_ts, now_qty) = self.series.back()?;
+        let cutoff = now_ts.checked_sub(300_000)?;
+        let &(_, past) = self.series.iter().rev().find(|&&(t, _)| t <= cutoff)?;
+        Some(now_qty - past)
+    }
+}
+
 /// Shared state between the async WS task and the GUI thread.
 pub struct SharedState {
     pub order_book: OrderBook,
@@ -609,8 +644,15 @@ pub struct SharedState {
     pub snapshot_fill_kill_series: Arc<Vec<FillKillSample>>,
     pub snapshot_cumulative_series: Arc<Vec<CumulativeSample>>,
     pub snapshot_depth_slices_epoch: u64,
+    /// Legacy flag; true only while `conn == ConnState::Live`.
     pub connected: bool,
+    /// Human-readable status mirrored from `conn` (UI still reads it).
     pub status_msg: String,
+    pub conn: ConnState,
+    /// Bumped on every `conn` transition.
+    pub conn_epoch: u64,
+    pub mark: MarkInfo,
+    pub oi: OiInfo,
     pub latency_ms: i64,
     pub tick_size: f64,
     pub price_decimals: usize,
@@ -642,6 +684,10 @@ impl SharedState {
             snapshot_depth_slices_epoch: u64::MAX,
             connected: false,
             status_msg: "Initializing...".to_string(),
+            conn: ConnState::Connecting,
+            conn_epoch: 0,
+            mark: MarkInfo::default(),
+            oi: OiInfo::default(),
             latency_ms: -1,
             tick_size: 0.1,
             price_decimals: 1,

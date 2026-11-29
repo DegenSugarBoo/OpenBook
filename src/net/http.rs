@@ -1,0 +1,76 @@
+//! One shared `reqwest::Client` and the REST calls built on it.
+
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+
+use super::binance;
+use crate::models::{ExchangeInfoResponse, RestDepthResponse, ServerTimeResponse};
+
+static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static EXCHANGE_INFO: tokio::sync::OnceCell<Arc<ExchangeInfoResponse>> =
+    tokio::sync::OnceCell::const_new();
+
+/// The process-wide client: connection reuse, bounded connect and total time.
+pub fn client() -> &'static reqwest::Client {
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .user_agent("openbook")
+            .build()
+            .expect("failed to build HTTP client")
+    })
+}
+
+pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, String> {
+    let resp = client()
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    resp.json::<T>().await.map_err(|e| e.to_string())
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub async fn fetch_depth_snapshot(symbol_upper: &str) -> Result<RestDepthResponse, String> {
+    get_json(&binance::depth_snapshot_url(symbol_upper)).await
+}
+
+/// One `/fapi/v1/time` round trip: `(local_before, local_after, server_time)`.
+pub async fn fetch_time_sample() -> Result<(i64, i64, i64), String> {
+    let before = now_ms() as i64;
+    let resp: ServerTimeResponse = get_json(&binance::time_url()).await?;
+    let after = now_ms() as i64;
+    Ok((before, after, resp.server_time as i64))
+}
+
+/// `/fapi/v1/openInterest`: `(open_interest_qty, exchange_time_ms)`.
+pub async fn fetch_open_interest(symbol_upper: &str) -> Result<(f64, u64), String> {
+    let oi: binance::RestOpenInterest = get_json(&binance::open_interest_url(symbol_upper)).await?;
+    let qty = oi.qty().ok_or("bad openInterest value")?;
+    Ok((qty, if oi.time > 0 { oi.time } else { now_ms() }))
+}
+
+/// Full exchange info, fetched at most once per process (concurrent callers
+/// share the one request). Failures are not cached.
+pub async fn exchange_info() -> Result<Arc<ExchangeInfoResponse>, String> {
+    EXCHANGE_INFO
+        .get_or_try_init(|| async {
+            get_json::<ExchangeInfoResponse>(&binance::exchange_info_url())
+                .await
+                .map(Arc::new)
+        })
+        .await
+        .cloned()
+}

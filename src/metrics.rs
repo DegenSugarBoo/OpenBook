@@ -388,6 +388,11 @@ impl MetricsEngine {
         self.lat_stats.offset_ms = offset_ms;
     }
 
+    /// Current best clock offset (local - exchange, ms), if one was measured.
+    pub fn clock_offset(&self) -> Option<i64> {
+        self.has_offset.then_some(self.offset_ms)
+    }
+
     /// Re-sync hook: feed one `/fapi/v1/time` measurement. Keeps the last 8 and
     /// uses the minimum-RTT sample (least asymmetric-delay error).
     pub fn add_offset_sample(&mut self, local_before_ms: i64, local_after_ms: i64, server_ms: i64) {
