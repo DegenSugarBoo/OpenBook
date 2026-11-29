@@ -569,12 +569,7 @@ fn normalize_non_negative(value: f64) -> f64 {
     }
 }
 
-fn sum_walked_qty(
-    levels: &[(f64, f64)],
-    lower_idx: i64,
-    upper_idx: i64,
-    tick_size: f64,
-) -> f64 {
+fn sum_walked_qty(levels: &[(f64, f64)], lower_idx: i64, upper_idx: i64, tick_size: f64) -> f64 {
     let mut total = 0.0;
     for &(price, qty) in levels {
         if !qty.is_finite() || qty <= 0.0 {
