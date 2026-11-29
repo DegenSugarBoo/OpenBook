@@ -2,8 +2,7 @@ use crate::micro::{
     BurstDirection, CumulativeSample, FillKillKpis, FillKillSample, RatioValue, ROLLING_WINDOW_MS,
 };
 use crate::models::{
-    DepthSlice, MarketImpact, PickerSharedState, PickerStatus,
-    SharedState, HISTORY_MAX_AGE_MS,
+    DepthSlice, MarketImpact, PickerSharedState, PickerStatus, SharedState, HISTORY_MAX_AGE_MS,
 };
 use crate::workspace::{
     build_default_tree, ensure_all_panes, migrate_legacy_prefs, migrate_v1_store,
@@ -13,7 +12,6 @@ use crate::workspace::{
 };
 use crate::{spawn_ticker_task, spawn_ws_task};
 use eframe::egui;
-use ordered_float::OrderedFloat;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -215,6 +213,38 @@ fn format_window_label(window_ms: u64) -> String {
 
 fn rolling_window_label() -> String {
     format_window_label(ROLLING_WINDOW_MS)
+}
+
+/// Aggregate book levels into ladder buckets using integer tick indexes.
+/// Bids round down and asks round up to the bucket, so the ladder never looks crossed.
+/// Returns at most `max_rows` rows, best price first (bids descending, asks ascending).
+fn aggregate_ladder(
+    levels: &[(f64, f64)],
+    bucket_size: f64,
+    tick_size: f64,
+    round_up: bool,
+    max_rows: usize,
+) -> Vec<(f64, f64)> {
+    if !(tick_size.is_finite() && tick_size > 0.0 && bucket_size.is_finite() && bucket_size > 0.0) {
+        return Vec::new();
+    }
+    let bucket_ticks = ((bucket_size / tick_size).round() as i64).max(1);
+    let mut buckets: BTreeMap<i64, f64> = BTreeMap::new();
+    for &(price, qty) in levels {
+        let tick_idx = (price / tick_size).round() as i64;
+        let bucket_idx = if round_up {
+            -(-tick_idx).div_euclid(bucket_ticks)
+        } else {
+            tick_idx.div_euclid(bucket_ticks)
+        };
+        *buckets.entry(bucket_idx).or_insert(0.0) += qty;
+    }
+    let to_row = |(&idx, &qty): (&i64, &f64)| ((idx * bucket_ticks) as f64 * tick_size, qty);
+    if round_up {
+        buckets.iter().take(max_rows).map(to_row).collect()
+    } else {
+        buckets.iter().rev().take(max_rows).map(to_row).collect()
+    }
 }
 
 fn format_price(value: f64, decimals: usize) -> String {
@@ -1636,29 +1666,20 @@ impl OrderBookApp {
     fn render_order_book_vertical(&self, ui: &mut egui::Ui, state: &StateSnapshot) {
         let bucket_size = self.active_bin_width;
 
-        // Aggregate into buckets
-        let mut bid_buckets: BTreeMap<OrderedFloat<f64>, f64> = BTreeMap::new();
-        for &(price, qty) in state.bids.iter() {
-            let bucket = (price / bucket_size).floor() * bucket_size;
-            *bid_buckets.entry(OrderedFloat(bucket)).or_insert(0.0) += qty;
-        }
-        let bids: Vec<(f64, f64)> = bid_buckets
-            .iter()
-            .rev()
-            .take(DEPTH_LEVELS)
-            .map(|(p, &q)| (p.0, q))
-            .collect();
-
-        let mut ask_buckets: BTreeMap<OrderedFloat<f64>, f64> = BTreeMap::new();
-        for &(price, qty) in state.asks.iter() {
-            let bucket = (price / bucket_size).floor() * bucket_size;
-            *ask_buckets.entry(OrderedFloat(bucket)).or_insert(0.0) += qty;
-        }
-        let asks: Vec<(f64, f64)> = ask_buckets
-            .iter()
-            .take(DEPTH_LEVELS)
-            .map(|(p, &q)| (p.0, q))
-            .collect();
+        let bids = aggregate_ladder(
+            &state.bids,
+            bucket_size,
+            state.tick_size,
+            false,
+            DEPTH_LEVELS,
+        );
+        let asks = aggregate_ladder(
+            &state.asks,
+            bucket_size,
+            state.tick_size,
+            true,
+            DEPTH_LEVELS,
+        );
 
         let max_qty = bids
             .iter()
@@ -2135,14 +2156,22 @@ impl OrderBookApp {
 
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                egui::RichText::new(format!("{} Fill {:.3}", rolling_window_label(), kpis.cum_fill_qty))
-                    .color(CYAN_COLOR)
-                    .small(),
+                egui::RichText::new(format!(
+                    "{} Fill {:.3}",
+                    rolling_window_label(),
+                    kpis.cum_fill_qty
+                ))
+                .color(CYAN_COLOR)
+                .small(),
             );
             ui.label(
-                egui::RichText::new(format!("{} Kill {:.3}", rolling_window_label(), kpis.cum_kill_qty))
-                    .color(AMBER_COLOR)
-                    .small(),
+                egui::RichText::new(format!(
+                    "{} Kill {:.3}",
+                    rolling_window_label(),
+                    kpis.cum_kill_qty
+                ))
+                .color(AMBER_COLOR)
+                .small(),
             );
             ui.label(
                 egui::RichText::new(format!("{} F:K {}", rolling_window_label(), ratio_text))
@@ -2151,9 +2180,13 @@ impl OrderBookApp {
                     .strong(),
             );
             ui.label(
-                egui::RichText::new(format!("{} Net {:.3}", rolling_window_label(), kpis.cum_net_qty))
-                    .color(net_color)
-                    .small(),
+                egui::RichText::new(format!(
+                    "{} Net {:.3}",
+                    rolling_window_label(),
+                    kpis.cum_net_qty
+                ))
+                .color(net_color)
+                .small(),
             );
             ui.label(
                 egui::RichText::new(format!("Overfill {:.1}%", kpis.overfill_pct))
@@ -2637,7 +2670,11 @@ impl OrderBookApp {
                 };
                 painter.circle_filled(point, radius, side_color.linear_multiply(0.9));
                 if self.fill_kill_highlight_overfill && sample.overfill {
-                    painter.circle_stroke(point, radius + 1.4_f32, egui::Stroke::new(1.0_f32, AMBER_COLOR));
+                    painter.circle_stroke(
+                        point,
+                        radius + 1.4_f32,
+                        egui::Stroke::new(1.0_f32, AMBER_COLOR),
+                    );
                 }
             }
         }
