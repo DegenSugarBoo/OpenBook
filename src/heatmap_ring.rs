@@ -113,15 +113,15 @@ impl HeatRing {
         }
     }
 
-    pub fn rows(&self) -> usize {
-        self.rows
-    }
+    #[cfg(test)]
     pub fn bucket(&self) -> f64 {
         self.bucket
     }
+    #[cfg(test)]
     pub fn regrid_count(&self) -> u64 {
         self.regrids
     }
+    #[cfg(test)]
     pub fn column_count(&self) -> usize {
         self.meta.len()
     }
@@ -318,10 +318,6 @@ impl HeatRing {
             self.gamma = gamma;
             self.full_dirty = true;
         }
-    }
-
-    pub fn gamma(&self) -> f32 {
-        self.gamma
     }
 
     /// `(reference, ceiling)` quantities of the current color scale.
@@ -540,3 +536,7 @@ fn ramp(t: f32, is_bid: bool) -> Color32 {
 #[cfg(test)]
 #[path = "../tests/unit/heatmap_ring_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/heatmap_bench.rs"]
+mod bench;

@@ -105,7 +105,7 @@ fn upload_and_paint_run_headless() {
     let mut ring = HeatRing::new(16, 128);
     let mut slices = vec![slice(1_000, 100.0, 1.0)];
     ring.sync(&slices, 99.0, 101.0, 0.1, 0.0);
-    let _ = ctx.run(Default::default(), |ctx| {
+    let _ = ctx.run_pass(Default::default(), |ctx| {
         ring.upload(ctx);
         slices.push(slice(1_250, 100.0, 1.0));
         ring.sync(&slices, 99.0, 101.0, 0.1, 0.0);

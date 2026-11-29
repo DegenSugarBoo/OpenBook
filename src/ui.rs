@@ -17,6 +17,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod heatmap_view;
+
 const DEPTH_LEVELS: usize = 15;
 
 const BID_COLOR: egui::Color32 = egui::Color32::from_rgb(0, 200, 80);
@@ -36,7 +38,6 @@ const REPAINT_MS_IDLE: u64 = 66;
 const REPAINT_MS_ACTIVE: u64 = 16;
 const INTERACTION_DECAY_MS: u64 = 200;
 /// Converts axis drag pixels into the wheel-delta units `wheel_zoom_factor` expects.
-const AXIS_DRAG_ZOOM_GAIN: f32 = 1.5;
 
 struct FillKillTimeDomain<'a> {
     start_ms: u64,
@@ -45,138 +46,7 @@ struct FillKillTimeDomain<'a> {
     events: &'a [FillKillSample],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HeatmapRenderKey {
-    depth_history_epoch: u64,
-    img_w: usize,
-    img_h: usize,
-    heatmap_price_center_bits: u64,
-    heatmap_price_range_bits: u64,
-    heatmap_time_offset_bits: u64,
-    heatmap_time_window_bits: u64,
-    heatmap_min_qty_bits: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct HoverCell {
-    slice_idx: usize,
-    row: usize,
-    timestamp_ms: u64,
-    price: f64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct HeatmapHoverLookup {
-    data_rect: egui::Rect,
-    heatmap_h: f32,
-    view_time_start: f64,
-    view_time_end: f64,
-    img_h: usize,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct PerfWindowSnapshot {
-    fps: f64,
-    frame_avg_ms: f64,
-    frame_max_ms: f64,
-    heatmap_rebuilds_per_sec: f64,
-    heatmap_rebuild_avg_ms: f64,
-    heatmap_rebuild_last_ms: f64,
-    heatmap_rebuild_max_ms: f64,
-    repaint_target_ms: f64,
-}
-
 // Temporary perf instrumentation for FPS/rebuild benchmarking.
-struct PerfStats {
-    window_start: Instant,
-    frame_count: u32,
-    frame_total_ms: f64,
-    frame_max_ms: f64,
-    heatmap_rebuild_count: u32,
-    heatmap_rebuild_total_ms: f64,
-    heatmap_rebuild_max_ms: f64,
-    heatmap_rebuild_last_ms: f64,
-    snapshot: PerfWindowSnapshot,
-}
-
-impl PerfStats {
-    fn new() -> Self {
-        Self {
-            window_start: Instant::now(),
-            frame_count: 0,
-            frame_total_ms: 0.0,
-            frame_max_ms: 0.0,
-            heatmap_rebuild_count: 0,
-            heatmap_rebuild_total_ms: 0.0,
-            heatmap_rebuild_max_ms: 0.0,
-            heatmap_rebuild_last_ms: 0.0,
-            snapshot: PerfWindowSnapshot {
-                repaint_target_ms: REPAINT_MS_IDLE as f64,
-                ..PerfWindowSnapshot::default()
-            },
-        }
-    }
-
-    fn set_repaint_target_ms(&mut self, repaint_target_ms: f64) {
-        self.snapshot.repaint_target_ms = repaint_target_ms.max(0.0);
-    }
-
-    fn record_frame(&mut self, elapsed: Duration) {
-        let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
-        self.frame_count = self.frame_count.saturating_add(1);
-        self.frame_total_ms += elapsed_ms;
-        self.frame_max_ms = self.frame_max_ms.max(elapsed_ms);
-        self.roll_window_if_ready(Instant::now());
-    }
-
-    fn record_heatmap_rebuild(&mut self, elapsed: Duration) {
-        let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
-        self.heatmap_rebuild_count = self.heatmap_rebuild_count.saturating_add(1);
-        self.heatmap_rebuild_total_ms += elapsed_ms;
-        self.heatmap_rebuild_max_ms = self.heatmap_rebuild_max_ms.max(elapsed_ms);
-        self.heatmap_rebuild_last_ms = elapsed_ms;
-        self.roll_window_if_ready(Instant::now());
-    }
-
-    fn snapshot(&self) -> PerfWindowSnapshot {
-        self.snapshot
-    }
-
-    fn roll_window_if_ready(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.window_start);
-        let elapsed_s = elapsed.as_secs_f64();
-        if elapsed_s < 1.0 {
-            return;
-        }
-
-        let frame_count = self.frame_count as f64;
-        let rebuild_count = self.heatmap_rebuild_count as f64;
-        self.snapshot.fps = frame_count / elapsed_s;
-        self.snapshot.frame_avg_ms = if self.frame_count > 0 {
-            self.frame_total_ms / frame_count
-        } else {
-            0.0
-        };
-        self.snapshot.frame_max_ms = self.frame_max_ms;
-        self.snapshot.heatmap_rebuilds_per_sec = rebuild_count / elapsed_s;
-        self.snapshot.heatmap_rebuild_avg_ms = if self.heatmap_rebuild_count > 0 {
-            self.heatmap_rebuild_total_ms / rebuild_count
-        } else {
-            0.0
-        };
-        self.snapshot.heatmap_rebuild_last_ms = self.heatmap_rebuild_last_ms;
-        self.snapshot.heatmap_rebuild_max_ms = self.heatmap_rebuild_max_ms;
-
-        self.window_start = now;
-        self.frame_count = 0;
-        self.frame_total_ms = 0.0;
-        self.frame_max_ms = 0.0;
-        self.heatmap_rebuild_count = 0;
-        self.heatmap_rebuild_total_ms = 0.0;
-        self.heatmap_rebuild_max_ms = 0.0;
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PickerSortMode {
     Volume,
@@ -355,26 +225,10 @@ pub struct OrderBookApp {
     fill_kill_show_infinity: bool,
     fill_kill_highlight_overfill: bool,
     fill_kill_hover_ts: Option<f64>,
-    heatmap_min_qty: f64,
-    heatmap_min_qty_input: String,
+    heatmap_view: heatmap_view::HeatmapView,
     // Heatmap state
-    heatmap_texture: Option<egui::TextureHandle>,
-    heatmap_render_key: Option<HeatmapRenderKey>,
-    heatmap_price_center: f64,
-    heatmap_price_center_ema: f64,
-    heatmap_price_range: f64,
-    heatmap_auto_center: bool,
-    heatmap_time_offset: f64,
-    heatmap_time_window: f64,
-    heatmap_grid_bid_qty: Vec<f32>,
-    heatmap_grid_ask_qty: Vec<f32>,
-    heatmap_pixels: Vec<egui::Color32>,
-    heatmap_grid_cols: usize,
-    heatmap_grid_rows: usize,
     desync_reconnect_deadline: Option<Instant>,
     last_interaction_time: Instant,
-    show_perf_overlay: bool,
-    perf_stats: PerfStats,
 }
 
 struct AppPaneRenderer<'a> {
@@ -431,7 +285,6 @@ impl OrderBookApp {
         let ticker_shutdown = Arc::new(AtomicBool::new(false));
 
         let default_symbol = "btcusdt".to_string();
-        let default_bin = 1.0;
         let (mut layout_store, persist_layout_store_on_next_frame) = if let Some(store) = cc
             .storage
             .and_then(|storage| eframe::get_value::<LayoutStoreV2>(storage, LAYOUT_STORE_V2_KEY))
@@ -480,30 +333,6 @@ impl OrderBookApp {
             active_profile_idx,
             persist_layout_store_on_next_frame,
         )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_bench() -> Self {
-        let mut dock_tree = build_default_tree();
-        let pane_tile_ids = ensure_all_panes(&mut dock_tree);
-        Self::from_parts(
-            Arc::new(Mutex::new(SharedState::new())),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(Mutex::new(PickerSharedState::new())),
-            Arc::new(AtomicBool::new(false)),
-            dock_tree,
-            pane_tile_ids,
-            LayoutStoreV2::default(),
-            0,
-            false,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bench_snapshot(&self, slices: Vec<Arc<DepthSlice>>) -> StateSnapshot {
-        let mut snap = self.shared.lock().unwrap().clone_snapshot(1_000_000.0);
-        snap.depth_slices = Arc::new(slices);
-        snap
     }
 
     /// Builds the app around already-created shared state, without touching the
@@ -561,25 +390,9 @@ impl OrderBookApp {
             fill_kill_show_infinity: true,
             fill_kill_highlight_overfill: true,
             fill_kill_hover_ts: None,
-            heatmap_min_qty: 0.0,
-            heatmap_min_qty_input: "0".to_string(),
-            heatmap_texture: None,
-            heatmap_render_key: None,
-            heatmap_price_center: 0.0,
-            heatmap_price_center_ema: 0.0,
-            heatmap_price_range: 0.0,
-            heatmap_auto_center: true,
-            heatmap_time_offset: 0.0,
-            heatmap_time_window: 0.0,
-            heatmap_grid_bid_qty: Vec::new(),
-            heatmap_grid_ask_qty: Vec::new(),
-            heatmap_pixels: Vec::new(),
-            heatmap_grid_cols: 0,
-            heatmap_grid_rows: 0,
+            heatmap_view: heatmap_view::HeatmapView::new(),
             desync_reconnect_deadline: None,
             last_interaction_time: Instant::now(),
-            show_perf_overlay: false,
-            perf_stats: PerfStats::new(),
         }
     }
 
@@ -609,19 +422,7 @@ impl OrderBookApp {
         self.active_bin_width = bin_width;
 
         // Reset heatmap state
-        self.heatmap_texture = None;
-        self.heatmap_render_key = None;
-        self.heatmap_price_center = 0.0;
-        self.heatmap_price_center_ema = 0.0;
-        self.heatmap_price_range = 0.0;
-        self.heatmap_auto_center = true;
-        self.heatmap_time_offset = 0.0;
-        self.heatmap_time_window = 0.0;
-        self.heatmap_grid_bid_qty.clear();
-        self.heatmap_grid_ask_qty.clear();
-        self.heatmap_pixels.clear();
-        self.heatmap_grid_cols = 0;
-        self.heatmap_grid_rows = 0;
+        self.heatmap_view.reset();
         self.fill_kill_hover_ts = None;
         self.desync_reconnect_deadline = None;
 
@@ -810,7 +611,6 @@ impl eframe::App for OrderBookApp {
 
     fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &root_ui.ctx().clone();
-        let frame_start = Instant::now();
 
         let repaint_ms =
             if self.last_interaction_time.elapsed() < Duration::from_millis(INTERACTION_DECAY_MS) {
@@ -819,7 +619,6 @@ impl eframe::App for OrderBookApp {
                 REPAINT_MS_IDLE
             };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
-        self.perf_stats.set_repaint_target_ms(repaint_ms as f64);
 
         let state = {
             let mut shared = self.shared.lock().unwrap();
@@ -831,7 +630,6 @@ impl eframe::App for OrderBookApp {
                 if Instant::now() >= deadline {
                     self.desync_reconnect_deadline = None;
                     self.reconnect();
-                    self.perf_stats.record_frame(frame_start.elapsed());
                     return;
                 }
             } else {
@@ -839,61 +637,6 @@ impl eframe::App for OrderBookApp {
             }
         } else {
             self.desync_reconnect_deadline = None;
-        }
-
-        // Auto-center heatmap on mid price with EMA smoothing to prevent jitter.
-        // Keep an unsnapped EMA center so bin snapping does not introduce quantization lock.
-        if self.heatmap_auto_center && state.mid_price > 0.0 {
-            let alpha = 0.03; // ~1-second settling at 30 FPS
-            let target = state.mid_price;
-            if self.heatmap_price_center_ema <= 0.0 || !self.heatmap_price_center_ema.is_finite() {
-                self.heatmap_price_center_ema = if self.heatmap_price_center > 0.0 {
-                    self.heatmap_price_center
-                } else {
-                    target
-                };
-            }
-            self.heatmap_price_center_ema += (target - self.heatmap_price_center_ema) * alpha;
-            self.heatmap_price_center =
-                Self::snap_price_to_bin(self.heatmap_price_center_ema, self.active_bin_width);
-        }
-        // Initialize center on first valid mid price
-        if self.heatmap_price_center == 0.0 && state.mid_price > 0.0 {
-            self.heatmap_price_center = state.mid_price;
-            if self.heatmap_price_center_ema == 0.0 {
-                self.heatmap_price_center_ema = state.mid_price;
-            }
-        }
-        if self.heatmap_auto_center && self.heatmap_price_range == 0.0 && state.mid_price > 0.0 {
-            let best_bid = state
-                .bids
-                .first()
-                .map(|(price, _)| *price)
-                .unwrap_or(state.mid_price);
-            let best_ask = state
-                .asks
-                .first()
-                .map(|(price, _)| *price)
-                .unwrap_or(state.mid_price);
-            let book_span = (best_ask - best_bid).abs();
-
-            let bid_low = state
-                .bids
-                .iter()
-                .take(DEPTH_LEVELS)
-                .next_back()
-                .map(|(price, _)| *price)
-                .unwrap_or(best_bid);
-            let ask_high = state
-                .asks
-                .iter()
-                .take(DEPTH_LEVELS)
-                .next_back()
-                .map(|(price, _)| *price)
-                .unwrap_or(best_ask);
-            let depth_span = (ask_high - bid_low).abs().max(book_span);
-            let min_range = (state.tick_size * 20.0).max(1e-9);
-            self.heatmap_price_range = (depth_span * 1.5).max(min_range).clamp(min_range, 5000.0);
         }
 
         self.sync_profile_indices();
@@ -1575,7 +1318,6 @@ impl eframe::App for OrderBookApp {
 
         if trigger_reconnect {
             self.reconnect();
-            self.perf_stats.record_frame(frame_start.elapsed());
             return;
         }
 
@@ -1663,26 +1405,10 @@ impl eframe::App for OrderBookApp {
             self.layout_dirty = true;
         }
 
-        self.perf_stats.record_frame(frame_start.elapsed());
     }
 }
 
 impl OrderBookApp {
-    fn snap_price_to_bin(price: f64, bin_width: f64) -> f64 {
-        if bin_width > 0.0 {
-            (price / bin_width).round() * bin_width
-        } else {
-            price
-        }
-    }
-
-    fn enable_heatmap_auto_center(&mut self) {
-        self.heatmap_auto_center = true;
-        if self.heatmap_price_center > 0.0 && self.heatmap_price_center.is_finite() {
-            self.heatmap_price_center_ema = self.heatmap_price_center;
-        }
-    }
-
     fn render_heatmap_pane_body(
         &mut self,
         ui: &mut egui::Ui,
@@ -1690,7 +1416,12 @@ impl OrderBookApp {
         state: &StateSnapshot,
     ) {
         ui.set_min_size(egui::vec2(48.0, 48.0));
-        self.render_heatmap(ui, ctx, state);
+        let _ = ctx;
+        let frame = self.heatmap_view.show(ui, state);
+        if frame.animating {
+            // Live scroll and view animations run at display refresh rate.
+            ui.ctx().request_repaint();
+        }
     }
 
     fn render_order_book_pane_body(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) {
@@ -2302,134 +2033,6 @@ impl OrderBookApp {
         let x_frac = ((timestamp_ms - start_ms as f64) / span).clamp(0.0, 1.0) as f32;
         plot.left() + x_frac * plot.width()
     }
-
-    fn nearest_depth_slice_index_from_slices(
-        depth_slices: &[Arc<DepthSlice>],
-        target_ts_ms: u64,
-    ) -> usize {
-        match depth_slices.binary_search_by_key(&target_ts_ms, |s| s.timestamp_ms) {
-            Ok(i) => i,
-            Err(i) => {
-                if i == 0 {
-                    0
-                } else if i >= depth_slices.len() {
-                    depth_slices.len().saturating_sub(1)
-                } else {
-                    let target = target_ts_ms as i128;
-                    let dt_left = (target - depth_slices[i - 1].timestamp_ms as i128).abs();
-                    let dt_right = (depth_slices[i].timestamp_ms as i128 - target).abs();
-                    if dt_left <= dt_right {
-                        i - 1
-                    } else {
-                        i
-                    }
-                }
-            }
-        }
-    }
-
-    fn nearest_depth_slice_index(state: &StateSnapshot, target_ts_ms: u64) -> usize {
-        Self::nearest_depth_slice_index_from_slices(&state.depth_slices, target_ts_ms)
-    }
-
-    fn build_slice_index_map(
-        depth_slices: &[Arc<DepthSlice>],
-        img_width: usize,
-        view_time_start: f64,
-        time_span: f64,
-    ) -> Vec<usize> {
-        let x_denom = (img_width.saturating_sub(1)).max(1) as f64;
-        let num_slices = depth_slices.len();
-        let mut map = Vec::with_capacity(img_width);
-        let mut cursor: usize = 0;
-
-        for x in 0..img_width {
-            let t_ms = (view_time_start + (x as f64 / x_denom) * time_span).max(0.0) as u64;
-            while cursor + 1 < num_slices {
-                let dt_cur =
-                    (depth_slices[cursor].timestamp_ms as i128 - t_ms as i128).unsigned_abs();
-                let dt_next =
-                    (depth_slices[cursor + 1].timestamp_ms as i128 - t_ms as i128).unsigned_abs();
-                if dt_next <= dt_cur {
-                    cursor += 1;
-                } else {
-                    break;
-                }
-            }
-            map.push(cursor);
-        }
-
-        map
-    }
-
-    fn heatmap_cell_idx(slice_idx: usize, row: usize, img_height: usize) -> usize {
-        slice_idx * img_height + row
-    }
-
-    fn price_at_row(row: usize, img_height: usize, price_min: f64, price_max: f64) -> f64 {
-        let span = price_max - price_min;
-        if img_height == 0 || !span.is_finite() || span <= 0.0 {
-            return price_min;
-        }
-        price_max - ((row as f64 + 0.5) / img_height as f64) * span
-    }
-
-    fn accumulate_side_qty(
-        bid_grid: &mut [f32],
-        ask_grid: &mut [f32],
-        idx: usize,
-        qty: f64,
-        is_bid: bool,
-    ) -> f32 {
-        if is_bid {
-            bid_grid[idx] += qty as f32;
-        } else {
-            ask_grid[idx] += qty as f32;
-        }
-        bid_grid[idx] + ask_grid[idx]
-    }
-
-    fn hover_cell_from_pointer(
-        &self,
-        pointer: egui::Pos2,
-        state: &StateSnapshot,
-        lookup: HeatmapHoverLookup,
-    ) -> Option<HoverCell> {
-        if state.depth_slices.is_empty()
-            || lookup.img_h == 0
-            || lookup.data_rect.width() <= 0.0
-            || lookup.heatmap_h <= 0.0
-            || !lookup.data_rect.contains(pointer)
-        {
-            return None;
-        }
-
-        let price_min = self.heatmap_price_center - self.heatmap_price_range / 2.0;
-        let price_max = self.heatmap_price_center + self.heatmap_price_range / 2.0;
-        let price_span = price_max - price_min;
-        if !price_span.is_finite() || price_span <= 0.0 {
-            return None;
-        }
-
-        let time_span = (lookup.view_time_end - lookup.view_time_start).max(1.0);
-        let x_frac =
-            ((pointer.x - lookup.data_rect.left()) / lookup.data_rect.width()).clamp(0.0, 1.0);
-        let hover_ts = (lookup.view_time_start + x_frac as f64 * time_span).max(0.0) as u64;
-        let slice_idx = Self::nearest_depth_slice_index(state, hover_ts);
-
-        let y_frac = ((pointer.y - lookup.data_rect.top()) / lookup.heatmap_h).clamp(0.0, 1.0);
-        let row = ((y_frac * lookup.img_h as f32) as usize).min(lookup.img_h.saturating_sub(1));
-        let price = Self::price_at_row(row, lookup.img_h, price_min, price_max);
-        let timestamp_ms = state.depth_slices[slice_idx].timestamp_ms;
-
-        Some(HoverCell {
-            slice_idx,
-            row,
-            timestamp_ms,
-            price,
-        })
-    }
-
     fn render_fill_kill_cumulative_chart(
         &mut self,
         ui: &mut egui::Ui,
@@ -2783,857 +2386,6 @@ impl OrderBookApp {
 
         hovered_here
     }
-
-    /// Build the heatmap ColorImage from depth slices
-    fn build_heatmap_image(
-        &mut self,
-        state: &StateSnapshot,
-        img_width: usize,
-        img_height: usize,
-        view_time_start: f64,
-        view_time_end: f64,
-    ) -> egui::ColorImage {
-        let price_min = self.heatmap_price_center - self.heatmap_price_range / 2.0;
-        let price_max = self.heatmap_price_center + self.heatmap_price_range / 2.0;
-        let bg = egui::Color32::from_rgb(13, 17, 23);
-
-        let num_slices = state.depth_slices.len();
-        let w = img_width.max(1);
-        let h = img_height.max(1);
-        if num_slices == 0 || img_width == 0 || img_height == 0 {
-            return egui::ColorImage::new([w, h], vec![bg; w * h]);
-        }
-        let price_span = price_max - price_min;
-        if !price_span.is_finite() || price_span <= 0.0 {
-            return egui::ColorImage::new([w, h], vec![bg; w * h]);
-        }
-
-        let grid_len = num_slices * img_height;
-        if self.heatmap_grid_cols != num_slices || self.heatmap_grid_rows != img_height {
-            self.heatmap_grid_cols = num_slices;
-            self.heatmap_grid_rows = img_height;
-            self.heatmap_grid_bid_qty.resize(grid_len, 0.0);
-            self.heatmap_grid_ask_qty.resize(grid_len, 0.0);
-        }
-        self.heatmap_grid_bid_qty[..grid_len].fill(0.0);
-        self.heatmap_grid_ask_qty[..grid_len].fill(0.0);
-
-        let mut global_max_qty: f32 = 0.0;
-        for (si, slice) in state.depth_slices.iter().enumerate() {
-            for (price, qty, is_bid) in slice.levels_in_range(price_min, price_max) {
-                if qty < self.heatmap_min_qty {
-                    continue;
-                }
-                let frac = (price_max - price) / price_span;
-                let row = (frac * img_height as f64) as usize;
-                if row < img_height {
-                    let idx = Self::heatmap_cell_idx(si, row, img_height);
-                    let total = Self::accumulate_side_qty(
-                        &mut self.heatmap_grid_bid_qty,
-                        &mut self.heatmap_grid_ask_qty,
-                        idx,
-                        qty,
-                        is_bid,
-                    );
-                    global_max_qty = global_max_qty.max(total);
-                }
-            }
-        }
-
-        self.heatmap_pixels.resize(img_width * img_height, bg);
-        self.heatmap_pixels.fill(bg);
-        if global_max_qty <= 0.0 {
-            let pixels = std::mem::take(&mut self.heatmap_pixels);
-            return egui::ColorImage::new([img_width, img_height], pixels);
-        }
-
-        let log_max = (1.0 + global_max_qty as f64).ln().max(1e-12);
-        let time_span = (view_time_end - view_time_start).max(1.0);
-        let slice_map =
-            Self::build_slice_index_map(&state.depth_slices, img_width, view_time_start, time_span);
-        for (x, &si) in slice_map.iter().enumerate() {
-            let row_base = si * img_height;
-            for y in 0..img_height {
-                let idx = row_base + y;
-                let bid = self.heatmap_grid_bid_qty[idx] as f64;
-                let ask = self.heatmap_grid_ask_qty[idx] as f64;
-                let qty_total = bid + ask;
-                if qty_total <= 0.0 {
-                    continue;
-                }
-                let intensity = (1.0 + qty_total).ln() / log_max;
-                let color = heatmap_color(intensity, bid >= ask);
-                self.heatmap_pixels[y * img_width + x] = color;
-            }
-        }
-
-        let pixels = std::mem::take(&mut self.heatmap_pixels);
-        egui::ColorImage::new([img_width, img_height], pixels)
-    }
-
-    fn apply_price_zoom_at_cursor(
-        &mut self,
-        scroll_delta: f32,
-        hover_pos: Option<egui::Pos2>,
-        rect: egui::Rect,
-        heatmap_h: f32,
-        tick_size: f64,
-    ) {
-        let zoom_factor = Self::wheel_zoom_factor(scroll_delta);
-        let min_range = tick_size * 5.0;
-
-        if let Some(mouse_pos) = hover_pos {
-            let price_min = self.heatmap_price_center - self.heatmap_price_range / 2.0;
-            let price_max = self.heatmap_price_center + self.heatmap_price_range / 2.0;
-            let frac = (mouse_pos.y - rect.top()) as f64 / heatmap_h as f64;
-            let price_at_cursor = price_max - frac * (price_max - price_min);
-
-            let new_range = (self.heatmap_price_range * zoom_factor).clamp(min_range, 5000.0);
-            let new_center = price_at_cursor - new_range / 2.0 + frac * new_range;
-            self.heatmap_price_range = new_range;
-            self.heatmap_price_center = new_center;
-        } else {
-            self.heatmap_price_range =
-                (self.heatmap_price_range * zoom_factor).clamp(min_range, 5000.0);
-        }
-        self.heatmap_auto_center = false;
-        self.last_interaction_time = Instant::now();
-    }
-
-    fn apply_time_zoom_at_cursor(
-        &mut self,
-        scroll_delta: f32,
-        hover_pos: Option<egui::Pos2>,
-        data_rect: egui::Rect,
-        total_span_secs: f64,
-    ) {
-        let zoom_factor = Self::wheel_zoom_factor(scroll_delta);
-        let min_window_secs = 5.0_f64.min(total_span_secs);
-        let max_window_secs = total_span_secs.max(min_window_secs);
-        let current_window = if self.heatmap_time_window <= 0.0 {
-            total_span_secs
-        } else {
-            self.heatmap_time_window
-        };
-        let new_window = (current_window * zoom_factor).clamp(min_window_secs, max_window_secs);
-
-        let mut new_offset = self.heatmap_time_offset;
-        if let Some(mouse_pos) = hover_pos {
-            let x_frac =
-                ((mouse_pos.x - data_rect.left()) / data_rect.width()).clamp(0.0, 1.0) as f64;
-            let right_frac = 1.0 - x_frac;
-            new_offset += right_frac * (current_window - new_window);
-        }
-
-        let max_offset_secs = (total_span_secs - new_window).max(0.0);
-        self.heatmap_time_offset = new_offset.clamp(0.0, max_offset_secs);
-        self.heatmap_time_window = new_window;
-        self.last_interaction_time = Instant::now();
-    }
-
-    fn latest_trade_for_pointer(trades: &[(u64, f64, f64, bool)]) -> Option<(u64, f64)> {
-        trades
-            .iter()
-            .max_by_key(|&&(timestamp_ms, _, _, _)| timestamp_ms)
-            .map(|&(timestamp_ms, price, _, _)| (timestamp_ms, price))
-    }
-
-    fn is_live_time_view(view_time_end: f64, total_time_end: f64, tolerance_ms: f64) -> bool {
-        let tolerance_ms = tolerance_ms.max(0.0);
-        total_time_end >= view_time_end && (total_time_end - view_time_end) <= tolerance_ms
-    }
-
-    /// Zoom multiplier for a wheel delta. Proportional to the delta, so the many
-    /// small per-frame deltas from smooth scrolling add up to the same total zoom
-    /// as one big step (the old fixed 0.9/1.1 per frame compounded wildly).
-    fn wheel_zoom_factor(scroll_delta: f32) -> f64 {
-        (-(scroll_delta as f64) * 0.004).exp().clamp(0.5, 2.0)
-    }
-
-    fn pointer_y_fraction(price: f64, price_min: f64, price_max: f64) -> Option<f32> {
-        if !price.is_finite() || !price_min.is_finite() || !price_max.is_finite() {
-            return None;
-        }
-        if price < price_min || price > price_max {
-            return None;
-        }
-        let span = price_max - price_min;
-        if span <= f64::EPSILON {
-            return None;
-        }
-        Some(((price_max - price) / span) as f32)
-    }
-
-    fn live_strip_width(heatmap_w: f32) -> f32 {
-        (heatmap_w * 0.16).clamp(28.0, 88.0).min(heatmap_w * 0.4)
-    }
-
-    fn split_heatmap_rects(rect: egui::Rect) -> (egui::Rect, egui::Rect) {
-        let live_strip_w = Self::live_strip_width(rect.width());
-        let data_w = (rect.width() - live_strip_w).max(1.0);
-        let data_rect = egui::Rect::from_min_size(rect.min, egui::vec2(data_w, rect.height()));
-        let live_strip_rect =
-            egui::Rect::from_min_max(egui::pos2(data_rect.right(), rect.top()), rect.max);
-        (data_rect, live_strip_rect)
-    }
-
-    fn depth_time_bounds(depth_slices: &[Arc<DepthSlice>]) -> Option<(f64, f64)> {
-        let start = depth_slices.first()?.timestamp_ms as f64;
-        let end = depth_slices.last()?.timestamp_ms as f64;
-        Some((start, end))
-    }
-
-    fn render_heatmap(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, state: &StateSnapshot) {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Min Size:").color(egui::Color32::GRAY));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.heatmap_min_qty_input)
-                    .desired_width(70.0)
-                    .font(egui::TextStyle::Monospace),
-            );
-            if let Ok(val) = self.heatmap_min_qty_input.trim().parse::<f64>() {
-                self.heatmap_min_qty = val.max(0.0);
-            }
-            ui.separator();
-            ui.checkbox(&mut self.show_perf_overlay, "Perf");
-        });
-        ui.add_space(4.0);
-
-        let available = ui.available_size();
-
-        if state.depth_slices.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    egui::RichText::new("Collecting depth data for heatmap...")
-                        .color(egui::Color32::GRAY)
-                        .italics(),
-                );
-            });
-            return;
-        }
-
-        // Reserve space for axis labels
-        let y_axis_w = available.x.clamp(24.0, 70.0);
-        let x_axis_h = 20.0_f32;
-        let legend_h = 10.0_f32;
-        let heatmap_w = (available.x - y_axis_w - 8.0).max(24.0);
-        let heatmap_h = (available.y - x_axis_h - legend_h - 8.0).max(24.0);
-
-        let img_w = (heatmap_w as usize).clamp(1, 800);
-        let img_h = (heatmap_h as usize).clamp(1, 600);
-
-        let Some((total_time_start, total_time_end)) =
-            Self::depth_time_bounds(state.depth_slices.as_ref())
-        else {
-            return;
-        };
-        let total_span_ms = (total_time_end - total_time_start).max(1.0);
-        let total_span_secs = total_span_ms / 1000.0;
-        let (view_time_start, view_time_end) = if self.heatmap_time_window <= 0.0 {
-            (total_time_start, total_time_end)
-        } else {
-            let min_window_secs = 5.0_f64.min(total_span_secs);
-            let max_window_secs = total_span_secs.max(min_window_secs);
-            self.heatmap_time_window = self
-                .heatmap_time_window
-                .clamp(min_window_secs, max_window_secs);
-
-            let max_offset_secs = (total_span_secs - self.heatmap_time_window).max(0.0);
-            self.heatmap_time_offset = self.heatmap_time_offset.clamp(0.0, max_offset_secs);
-
-            let window_ms = self.heatmap_time_window * 1000.0;
-            let right_edge = total_time_end - self.heatmap_time_offset * 1000.0;
-            let left_edge = right_edge - window_ms;
-            (
-                left_edge.max(total_time_start),
-                right_edge.min(total_time_end),
-            )
-        };
-        let is_live_follow = Self::is_live_time_view(view_time_end, total_time_end, 1.0);
-        let latest_trade = Self::latest_trade_for_pointer(state.trades.as_ref());
-        // Once the user zooms or pans the price axis, auto-center is off and the
-        // view stays exactly where they put it (double-click / Re-center restores it).
-
-        let render_key = HeatmapRenderKey {
-            depth_history_epoch: state.depth_history_epoch,
-            img_w,
-            img_h,
-            heatmap_price_center_bits: self.heatmap_price_center.to_bits(),
-            heatmap_price_range_bits: self.heatmap_price_range.to_bits(),
-            heatmap_time_offset_bits: self.heatmap_time_offset.to_bits(),
-            heatmap_time_window_bits: self.heatmap_time_window.to_bits(),
-            heatmap_min_qty_bits: self.heatmap_min_qty.to_bits(),
-        };
-        if self.heatmap_render_key != Some(render_key) {
-            let build_start = Instant::now();
-            let image =
-                self.build_heatmap_image(state, img_w, img_h, view_time_start, view_time_end);
-            self.perf_stats
-                .record_heatmap_rebuild(build_start.elapsed());
-            if let Some(handle) = self.heatmap_texture.as_mut() {
-                handle.set(image, egui::TextureOptions::NEAREST);
-            } else {
-                self.heatmap_texture =
-                    Some(ctx.load_texture("heatmap", image, egui::TextureOptions::NEAREST));
-            }
-            self.heatmap_render_key = Some(render_key);
-        }
-
-        // Show a live pointer from the latest trade only while viewing live time.
-        let pointer_price_min = self.heatmap_price_center - self.heatmap_price_range / 2.0;
-        let pointer_price_max = self.heatmap_price_center + self.heatmap_price_range / 2.0;
-        let pointer_time_span = (view_time_end - view_time_start).max(1.0);
-        let last_trade_info: Option<(f32, f32, f64)> = if is_live_follow {
-            latest_trade.and_then(|(timestamp_ms, price)| {
-                Self::pointer_y_fraction(price, pointer_price_min, pointer_price_max).map(
-                    |y_frac| {
-                        let x_frac = ((timestamp_ms as f64 - view_time_start) / pointer_time_span)
-                            .clamp(0.0, 1.0) as f32;
-                        (x_frac, y_frac, price)
-                    },
-                )
-            })
-        } else {
-            None
-        };
-
-        ui.horizontal(|ui| {
-            // Heatmap image + overlays
-            ui.vertical(|ui| {
-                let (rect, response) = ui.allocate_exact_size(
-                    egui::vec2(heatmap_w, heatmap_h),
-                    egui::Sense::click_and_drag(),
-                );
-                let (data_rect, _live_strip_rect) = Self::split_heatmap_rects(rect);
-                let data_w = data_rect.width();
-
-                // Draw the heatmap texture
-                if let Some(tex) = &self.heatmap_texture {
-                    ui.painter().image(
-                        tex.id(),
-                        data_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
-                }
-
-                // Draw live pointer from latest trade x-anchor through the right strip.
-                if let Some((x_frac, y_frac, _price)) = last_trade_info {
-                    if (0.0..=1.0).contains(&y_frac) {
-                        let px = data_rect.left() + x_frac * data_w;
-                        let py = rect.top() + y_frac * heatmap_h;
-                        let pointer_color = egui::Color32::from_rgb(255, 200, 50);
-                        ui.painter().line_segment(
-                            [egui::pos2(px, py), egui::pos2(rect.right(), py)],
-                            egui::Stroke::new(1.5_f32, pointer_color),
-                        );
-                    }
-                }
-
-                // Overlay trade markers
-                if !state.trades.is_empty() && !state.depth_slices.is_empty() {
-                    let price_min = self.heatmap_price_center - self.heatmap_price_range / 2.0;
-                    let price_max = self.heatmap_price_center + self.heatmap_price_range / 2.0;
-                    let time_span = (view_time_end - view_time_start).max(1.0);
-
-                    let max_trade_qty = state.trades.iter().map(|t| t.2).fold(0.0f64, f64::max);
-
-                    for &(ts, price, qty, is_buy) in state.trades.iter() {
-                        let t = ts as f64;
-                        if t < view_time_start || t > view_time_end {
-                            continue;
-                        }
-                        if price < price_min || price > price_max {
-                            continue;
-                        }
-                        let x_frac = (t - view_time_start) / time_span;
-                        let y_frac = (price_max - price) / (price_max - price_min);
-                        let px = data_rect.left() + x_frac as f32 * data_w;
-                        let py = rect.top() + y_frac as f32 * heatmap_h;
-
-                        let radius = if max_trade_qty > 0.0 {
-                            2.0 + (qty / max_trade_qty) as f32 * 5.0
-                        } else {
-                            3.0
-                        };
-                        let color = if is_buy {
-                            egui::Color32::from_rgb(50, 255, 100)
-                        } else {
-                            egui::Color32::from_rgb(255, 80, 80)
-                        };
-                        ui.painter()
-                            .circle_filled(egui::pos2(px, py), radius, color);
-                    }
-                }
-
-                let hint_rect = egui::Rect::from_min_size(
-                    egui::pos2(rect.left() + 6.0, rect.top() + 6.0),
-                    egui::vec2(235.0, 50.0),
-                );
-                ui.painter().rect_filled(
-                    hint_rect,
-                    4.0,
-                    egui::Color32::from_rgba_unmultiplied(25, 25, 25, 160),
-                );
-                ui.painter().text(
-                    egui::pos2(hint_rect.left() + 6.0, hint_rect.top() + 4.0),
-                    egui::Align2::LEFT_TOP,
-                    "Wheel: Time Zoom\nWheel on Price Axis / Cmd+Wheel: Price Zoom\nDrag: Pan\nDouble-click: Re-center",
-                    egui::FontId::monospace(9.0),
-                    egui::Color32::from_rgb(170, 170, 170),
-                );
-
-                if self.show_perf_overlay {
-                    let perf = self.perf_stats.snapshot();
-                    let snap_delta = self.heatmap_price_center - self.heatmap_price_center_ema;
-                    let snap_delta_bins = if self.active_bin_width > 0.0 {
-                        snap_delta / self.active_bin_width
-                    } else {
-                        0.0
-                    };
-                    let perf_rect = egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + 6.0, hint_rect.bottom() + 4.0),
-                        egui::vec2(310.0, 116.0),
-                    );
-                    let perf_text = format!(
-                        "FPS: {:.1} (avg {:.2}ms, max {:.2}ms)\nHeatmap rebuild: {:.1}/s\nRebuild avg/last/max: {:.2}/{:.2}/{:.2}ms\nRepaint target: {:.0}ms\nAuto-center: {}\nMid/EMA/Snapped: {:.2} / {:.2} / {:.2}\nSnap delta: {:+.4} ({:+.3} bins @ {:.4})",
-                        perf.fps,
-                        perf.frame_avg_ms,
-                        perf.frame_max_ms,
-                        perf.heatmap_rebuilds_per_sec,
-                        perf.heatmap_rebuild_avg_ms,
-                        perf.heatmap_rebuild_last_ms,
-                        perf.heatmap_rebuild_max_ms,
-                        perf.repaint_target_ms,
-                        if self.heatmap_auto_center { "ON" } else { "OFF" },
-                        state.mid_price,
-                        self.heatmap_price_center_ema,
-                        self.heatmap_price_center,
-                        snap_delta,
-                        snap_delta_bins,
-                        self.active_bin_width,
-                    );
-                    ui.painter().rect_filled(
-                        perf_rect,
-                        4.0,
-                        egui::Color32::from_rgba_unmultiplied(25, 25, 25, 170),
-                    );
-                    ui.painter().text(
-                        egui::pos2(perf_rect.left() + 6.0, perf_rect.top() + 4.0),
-                        egui::Align2::LEFT_TOP,
-                        perf_text,
-                        egui::FontId::monospace(9.0),
-                        egui::Color32::from_rgb(190, 190, 190),
-                    );
-                }
-
-                let hover_lookup = HeatmapHoverLookup {
-                    data_rect,
-                    heatmap_h,
-                    view_time_start,
-                    view_time_end,
-                    img_h,
-                };
-                if response.hovered() {
-                    let hover_cell = response.hover_pos().and_then(|pointer| {
-                        self.hover_cell_from_pointer(pointer, state, hover_lookup)
-                    });
-                    if let Some(cell) = hover_cell {
-                        let idx = Self::heatmap_cell_idx(cell.slice_idx, cell.row, img_h);
-                        let bid = self
-                            .heatmap_grid_bid_qty
-                            .get(idx)
-                            .copied()
-                            .unwrap_or_default() as f64;
-                        let ask = self
-                            .heatmap_grid_ask_qty
-                            .get(idx)
-                            .copied()
-                            .unwrap_or_default() as f64;
-                        let size = bid + ask;
-                        let notional = size * cell.price;
-
-                        response.clone().on_hover_ui_at_pointer(|ui| {
-                            ui.label(format!("Time: {}", format_hms_millis(cell.timestamp_ms)));
-                            ui.label(format!(
-                                "Price: {}",
-                                format_price(cell.price, state.price_decimals)
-                            ));
-                            ui.label(format!("Size: {:.4}", size));
-                            ui.label(format!("Notional: {:.2}", notional));
-                        });
-                    }
-                }
-
-                // Handle zoom (scroll) and pan (drag)
-                // Hit-test by pointer position, not `response.hovered()`: egui withholds
-                // hover when a nearby drag widget (e.g. the tile splitter) wins the hit test.
-                // Plain wheel = time zoom; Cmd/Ctrl or Shift + wheel = price zoom.
-                let (scroll_delta, price_modifier, pointer) = ui.input(|i| {
-                    (
-                        i.smooth_scroll_delta.y + i.smooth_scroll_delta.x,
-                        i.modifiers.command || i.modifiers.shift,
-                        i.pointer.hover_pos(),
-                    )
-                });
-                if scroll_delta != 0.0 && ui.rect_contains_pointer(rect) {
-                    if price_modifier {
-                        self.apply_price_zoom_at_cursor(
-                            scroll_delta,
-                            pointer,
-                            rect,
-                            heatmap_h,
-                            state.tick_size,
-                        );
-                    } else {
-                        self.apply_time_zoom_at_cursor(
-                            scroll_delta,
-                            pointer,
-                            data_rect,
-                            total_span_secs,
-                        );
-                    }
-                }
-
-                if response.dragged() {
-                    let drag_delta = ui.input(|i| i.pointer.delta());
-
-                    // Vertical pan (price)
-                    let price_per_pixel = self.heatmap_price_range / heatmap_h as f64;
-                    self.heatmap_price_center += drag_delta.y as f64 * price_per_pixel;
-                    self.heatmap_auto_center = false;
-
-                    // Horizontal pan (time)
-                    if drag_delta.x != 0.0 {
-                        let current_window = if self.heatmap_time_window <= 0.0 {
-                            total_span_secs
-                        } else {
-                            self.heatmap_time_window
-                        };
-                        let secs_per_pixel = current_window / data_w as f64;
-
-                        if self.heatmap_time_window <= 0.0 {
-                            self.heatmap_time_window = total_span_secs;
-                        }
-
-                        let max_offset_secs = (total_span_secs - self.heatmap_time_window).max(0.0);
-                        self.heatmap_time_offset = (self.heatmap_time_offset
-                            + drag_delta.x as f64 * secs_per_pixel)
-                            .clamp(0.0, max_offset_secs);
-                    }
-                    self.last_interaction_time = Instant::now();
-                }
-
-                if response.double_clicked() {
-                    self.enable_heatmap_auto_center();
-                    self.heatmap_price_range = 0.0;
-                    self.heatmap_time_offset = 0.0;
-                    self.heatmap_time_window = 0.0;
-                    self.last_interaction_time = Instant::now();
-                }
-
-                // Auto-center indicator
-                let time_is_custom =
-                    self.heatmap_time_window > 0.0 || self.heatmap_time_offset > 0.0;
-                if !self.heatmap_auto_center || time_is_custom {
-                    let btn_rect = egui::Rect::from_min_size(
-                        egui::pos2(rect.right() - 70.0, rect.top() + 4.0),
-                        egui::vec2(66.0, 18.0),
-                    );
-                    ui.painter().rect_filled(
-                        btn_rect,
-                        4.0,
-                        egui::Color32::from_rgba_unmultiplied(30, 30, 30, 200),
-                    );
-                    ui.painter().text(
-                        btn_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "Re-center",
-                        egui::FontId::monospace(10.0),
-                        egui::Color32::from_rgb(255, 200, 50),
-                    );
-                    if ui.allocate_rect(btn_rect, egui::Sense::click()).clicked() {
-                        self.enable_heatmap_auto_center();
-                        self.heatmap_price_range = 0.0;
-                        self.heatmap_time_offset = 0.0;
-                        self.heatmap_time_window = 0.0;
-                        self.last_interaction_time = Instant::now();
-                    }
-                }
-            });
-
-            // Y-axis labels (price) on right side
-            ui.allocate_ui(egui::vec2(y_axis_w, heatmap_h), |ui| {
-                let price_min = self.heatmap_price_center - self.heatmap_price_range / 2.0;
-                let price_max = self.heatmap_price_center + self.heatmap_price_range / 2.0;
-                let axis_rect = ui.available_rect_before_wrap();
-                let num_labels = 8;
-                for i in 0..=num_labels {
-                    let frac = i as f32 / num_labels as f32;
-                    let price = price_max - (frac as f64) * (price_max - price_min);
-                    let y = axis_rect.top() + frac * heatmap_h;
-                    ui.painter().text(
-                        egui::pos2(axis_rect.left() + 4.0, y),
-                        egui::Align2::LEFT_CENTER,
-                        format_price(price, state.price_decimals),
-                        egui::FontId::monospace(10.0),
-                        egui::Color32::from_rgb(150, 150, 150),
-                    );
-                }
-                // Draw last trade price pointer and badge
-                if let Some((_x_frac, y_frac, price)) = last_trade_info {
-                    if (0.0..=1.0).contains(&y_frac) {
-                        let y = axis_rect.top() + y_frac * heatmap_h;
-                        let badge_color = egui::Color32::from_rgb(255, 200, 50);
-                        let price_text = format_price(price, state.price_decimals);
-                        let font = egui::FontId::monospace(10.0);
-
-                        // Pointer line continuation into y-axis area
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(axis_rect.left(), y),
-                                egui::pos2(axis_rect.left() + 6.0, y),
-                            ],
-                            egui::Stroke::new(1.5_f32, badge_color),
-                        );
-
-                        // Price badge
-                        let text_galley = ui.painter().layout_no_wrap(
-                            price_text.clone(),
-                            font.clone(),
-                            badge_color,
-                        );
-                        let badge_w = text_galley.size().x + 8.0;
-                        let badge_h = text_galley.size().y + 4.0;
-                        let badge_rect = egui::Rect::from_min_size(
-                            egui::pos2(axis_rect.left(), y - badge_h / 2.0),
-                            egui::vec2(badge_w, badge_h),
-                        );
-                        ui.painter().rect_filled(badge_rect, 3.0, badge_color);
-                        ui.painter().text(
-                            badge_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            price_text,
-                            font,
-                            egui::Color32::BLACK,
-                        );
-                    }
-                }
-
-                let y_axis_rect =
-                    egui::Rect::from_min_size(axis_rect.min, egui::vec2(y_axis_w, heatmap_h));
-                // Drag the price scale up/down to stretch/squeeze it (TradingView-style).
-                let y_axis_response = ui
-                    .allocate_rect(y_axis_rect, egui::Sense::drag())
-                    .on_hover_cursor(egui::CursorIcon::ResizeVertical);
-                if y_axis_response.dragged() {
-                    let drag_y = y_axis_response.drag_delta().y;
-                    if drag_y != 0.0 {
-                        // Up = zoom in, down = zoom out; anchored at the view center.
-                        self.apply_price_zoom_at_cursor(
-                            -drag_y * AXIS_DRAG_ZOOM_GAIN,
-                            None,
-                            axis_rect,
-                            heatmap_h,
-                            state.tick_size,
-                        );
-                    }
-                }
-                let (y_axis_scroll, pointer) =
-                    ui.input(|i| (i.smooth_scroll_delta.y, i.pointer.hover_pos()));
-                if y_axis_scroll != 0.0 && ui.rect_contains_pointer(y_axis_rect) {
-                    self.apply_price_zoom_at_cursor(
-                        y_axis_scroll,
-                        pointer,
-                        axis_rect,
-                        heatmap_h,
-                        state.tick_size,
-                    );
-                }
-            });
-        });
-
-        // Color legend bar
-        ui.horizontal(|ui| {
-            self.render_color_legend(ui, heatmap_w, legend_h);
-            ui.allocate_space(egui::vec2(y_axis_w, legend_h));
-        });
-
-        // X-axis labels (time)
-        ui.horizontal(|ui| {
-            let (axis_rect, axis_response) =
-                ui.allocate_exact_size(egui::vec2(heatmap_w, x_axis_h), egui::Sense::drag());
-            let axis_response = axis_response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-            let axis_data_w = (heatmap_w - Self::live_strip_width(heatmap_w)).max(1.0);
-            let time_span = (view_time_end - view_time_start).max(1.0);
-            let num_labels = 6;
-            for i in 0..=num_labels {
-                let frac = i as f64 / num_labels as f64;
-                let t_ms = view_time_start + frac * time_span;
-                let total_secs = (t_ms / 1000.0) as u64;
-                let h = (total_secs / 3600) % 24;
-                let m = (total_secs / 60) % 60;
-                let s = total_secs % 60;
-                let x = axis_rect.left() + frac as f32 * axis_data_w;
-                ui.painter().text(
-                    egui::pos2(x, axis_rect.top() + 4.0),
-                    egui::Align2::CENTER_TOP,
-                    format!("{:02}:{:02}:{:02}", h, m, s),
-                    egui::FontId::monospace(10.0),
-                    egui::Color32::from_rgb(150, 150, 150),
-                );
-            }
-
-            let axis_scroll = ui.input(|i| i.smooth_scroll_delta);
-            let axis_scroll_delta = if axis_scroll.y != 0.0 {
-                axis_scroll.y
-            } else {
-                axis_scroll.x
-            };
-            // Drag the time scale left/right to stretch/squeeze it, anchored at the
-            // right (newest) edge.
-            if axis_response.dragged() {
-                let drag_x = axis_response.drag_delta().x;
-                if drag_x != 0.0 {
-                    let axis_data_rect =
-                        egui::Rect::from_min_size(axis_rect.min, egui::vec2(axis_data_w, x_axis_h));
-                    self.apply_time_zoom_at_cursor(
-                        drag_x * AXIS_DRAG_ZOOM_GAIN,
-                        None,
-                        axis_data_rect,
-                        total_span_secs,
-                    );
-                }
-            }
-            if axis_scroll_delta != 0.0 && ui.rect_contains_pointer(axis_rect) {
-                let axis_data_rect =
-                    egui::Rect::from_min_size(axis_rect.min, egui::vec2(axis_data_w, x_axis_h));
-                self.apply_time_zoom_at_cursor(
-                    axis_scroll_delta,
-                    axis_response.hover_pos(),
-                    axis_data_rect,
-                    total_span_secs,
-                );
-            }
-
-            ui.allocate_space(egui::vec2(y_axis_w, x_axis_h));
-        });
-    }
-
-    fn render_color_legend(&self, ui: &mut egui::Ui, width: f32, height: f32) {
-        let width_px = width.max(1.0).round() as usize;
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-        let painter = ui.painter();
-        let denom = (width_px.saturating_sub(1)).max(1) as f32;
-
-        for x in 0..width_px {
-            let t_pos = x as f32 / denom;
-            let (intensity, is_bid) = if t_pos < 0.5 {
-                (1.0 - (t_pos / 0.5), false)
-            } else {
-                ((t_pos - 0.5) / 0.5, true)
-            };
-            let color = heatmap_color(intensity as f64, is_bid);
-            let x0 = rect.left() + x as f32;
-            let x1 = (x0 + 1.0).min(rect.right());
-            let col_rect =
-                egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom()));
-            painter.rect_filled(col_rect, 0.0, color);
-        }
-
-        painter.text(
-            egui::pos2(rect.left() + 3.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            "Asks",
-            egui::FontId::proportional(9.0),
-            egui::Color32::GRAY,
-        );
-        painter.text(
-            egui::pos2(rect.right() - 3.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            "Bids",
-            egui::FontId::proportional(9.0),
-            egui::Color32::GRAY,
-        );
-    }
-}
-
-/// Map heatmap intensity (0..1) to a color, tinted by bid/ask side
-fn heatmap_color(intensity: f64, is_bid: bool) -> egui::Color32 {
-    let t = intensity.clamp(0.0, 1.0) as f32;
-
-    if is_bid {
-        // Green-tinted: dark → dark green → cyan → yellow → white
-        if t < 0.2 {
-            let s = t / 0.2;
-            lerp_color(
-                egui::Color32::from_rgb(5, 10, 5),
-                egui::Color32::from_rgb(0, 60, 30),
-                s,
-            )
-        } else if t < 0.5 {
-            let s = (t - 0.2) / 0.3;
-            lerp_color(
-                egui::Color32::from_rgb(0, 60, 30),
-                egui::Color32::from_rgb(0, 180, 120),
-                s,
-            )
-        } else if t < 0.8 {
-            let s = (t - 0.5) / 0.3;
-            lerp_color(
-                egui::Color32::from_rgb(0, 180, 120),
-                egui::Color32::from_rgb(180, 230, 80),
-                s,
-            )
-        } else {
-            let s = (t - 0.8) / 0.2;
-            lerp_color(
-                egui::Color32::from_rgb(180, 230, 80),
-                egui::Color32::from_rgb(255, 255, 220),
-                s,
-            )
-        }
-    } else {
-        // Red-tinted: dark → dark red → magenta → orange → white
-        if t < 0.2 {
-            let s = t / 0.2;
-            lerp_color(
-                egui::Color32::from_rgb(10, 5, 5),
-                egui::Color32::from_rgb(60, 0, 20),
-                s,
-            )
-        } else if t < 0.5 {
-            let s = (t - 0.2) / 0.3;
-            lerp_color(
-                egui::Color32::from_rgb(60, 0, 20),
-                egui::Color32::from_rgb(180, 30, 60),
-                s,
-            )
-        } else if t < 0.8 {
-            let s = (t - 0.5) / 0.3;
-            lerp_color(
-                egui::Color32::from_rgb(180, 30, 60),
-                egui::Color32::from_rgb(230, 160, 50),
-                s,
-            )
-        } else {
-            let s = (t - 0.8) / 0.2;
-            lerp_color(
-                egui::Color32::from_rgb(230, 160, 50),
-                egui::Color32::from_rgb(255, 255, 220),
-                s,
-            )
-        }
-    }
-}
-
-fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
-    let t = t.clamp(0.0, 1.0);
-    egui::Color32::from_rgb(
-        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8,
-        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8,
-        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
-    )
 }
 
 // A cloneable snapshot of the shared state for the UI to consume.
@@ -3797,7 +2549,3 @@ impl SharedState {
 #[cfg(test)]
 #[path = "../tests/unit/ui_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "../tests/unit/heatmap_bench.rs"]
-mod heatmap_bench;
