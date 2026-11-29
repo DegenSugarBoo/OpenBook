@@ -95,7 +95,7 @@ impl LadderView {
 
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
         let painter = ui.painter_at(rect);
-        if state.bids.is_empty() && state.asks.is_empty() || !(tick > 0.0) {
+        if (state.bids.is_empty() && state.asks.is_empty()) || tick.is_nan() || tick <= 0.0 {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
@@ -106,8 +106,8 @@ impl LadderView {
             return false;
         }
 
-        let per_side = (((rect.height() - MID_H) / 2.0 / ROW_H).floor() as usize)
-            .clamp(1, MAX_ROWS_PER_SIDE);
+        let per_side =
+            (((rect.height() - MID_H) / 2.0 / ROW_H).floor() as usize).clamp(1, MAX_ROWS_PER_SIDE);
         let asks = aggregate_ladder(&state.asks, bucket, tick, true, per_side);
         let bids = aggregate_ladder(&state.bids, bucket, tick, false, per_side);
         let key = |is_bid: bool, price: f64| Key {
@@ -148,7 +148,11 @@ impl LadderView {
             self.scale = visible_max;
         } else {
             // Grow fast (never clip for long), shrink slowly.
-            let k = if visible_max > self.scale { (ks * 3.0).min(1.0) } else { ks };
+            let k = if visible_max > self.scale {
+                (ks * 3.0).min(1.0)
+            } else {
+                ks
+            };
             self.scale += (visible_max - self.scale) * k;
         }
         let scale = self.scale.max(f32::EPSILON);
@@ -249,14 +253,22 @@ impl LadderView {
                     Align2::LEFT_CENTER,
                     format_price(price, state.price_decimals),
                     font.clone(),
-                    if is_best { color } else { color.gamma_multiply(0.85) },
+                    if is_best {
+                        color
+                    } else {
+                        color.gamma_multiply(0.85)
+                    },
                 );
                 painter.text(
                     pos2(x_size_r, text_y),
                     Align2::RIGHT_CENTER,
                     compact_qty(qty),
                     font.clone(),
-                    if is_wall || is_best { VALUE } else { VALUE.gamma_multiply(0.7) },
+                    if is_wall || is_best {
+                        VALUE
+                    } else {
+                        VALUE.gamma_multiply(0.7)
+                    },
                 );
                 if let Some(p) = hover {
                     if row.contains(p) {
@@ -283,8 +295,16 @@ impl LadderView {
                 .iter()
                 .fold((0.0, 0.0), |(q, n), &(p, l)| (q + l, n + p * l));
             let avg = if cq > 0.0 { cn / cq } else { level };
-            let dist_bps = if mid > 0.0 { (level - mid).abs() / mid * 1e4 } else { 0.0 };
-            let slip_bps = if mid > 0.0 { (avg - mid).abs() / mid * 1e4 } else { 0.0 };
+            let dist_bps = if mid > 0.0 {
+                (level - mid).abs() / mid * 1e4
+            } else {
+                0.0
+            };
+            let slip_bps = if mid > 0.0 {
+                (avg - mid).abs() / mid * 1e4
+            } else {
+                0.0
+            };
             response.on_hover_ui_at_pointer(|ui| {
                 ui.label(
                     egui::RichText::new(format!(
@@ -326,7 +346,11 @@ impl LadderView {
                     selected,
                     egui::RichText::new(text).monospace().size(10.5),
                 );
-                if ui.add(b).on_hover_text(format!("{g} tick(s) per row")).clicked() {
+                if ui
+                    .add(b)
+                    .on_hover_text(format!("{g} tick(s) per row"))
+                    .clicked()
+                {
                     self.group_idx = i;
                     self.bars.clear();
                     self.prev_qty.clear();
@@ -335,8 +359,11 @@ impl LadderView {
                 }
             }
             ui.separator();
-            ui.toggle_value(&mut self.show_cumulative, egui::RichText::new("Σ depth").small())
-                .on_hover_text("Shade cumulative depth behind the level bars");
+            ui.toggle_value(
+                &mut self.show_cumulative,
+                egui::RichText::new("Σ depth").small(),
+            )
+            .on_hover_text("Shade cumulative depth behind the level bars");
         });
         ui.add_space(2.0);
     }

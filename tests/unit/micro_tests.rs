@@ -43,12 +43,7 @@ fn sweep_trade(ts: u64, price: f64, qty: f64, is_buy: bool) -> Trade {
 
 /// Feeds pre-book at 1000, the trades, the post-book at `post_ts`, and a
 /// closing batch; returns the engine.
-fn run_sweep(
-    pre: &OrderBook,
-    trades: &[Trade],
-    post: &OrderBook,
-    post_ts: u64,
-) -> SweepEngine {
+fn run_sweep(pre: &OrderBook, trades: &[Trade], post: &OrderBook, post_ts: u64) -> SweepEngine {
     let mut e = SweepEngine::new();
     e.on_depth(pre, 1_000, 0.1);
     for t in trades {
@@ -195,7 +190,11 @@ fn sweep_two_bursts_in_one_batch_do_not_leak_pull() {
     e.on_trade(&sweep_trade(1_200, 100.0, 1.0, false)); // closes previous burst
     e.on_depth(&post, 1_210, 0.1);
     e.on_depth(&post, 1_500, 0.1);
-    for s in e.samples().iter().filter(|s| s.direction == BurstDirection::Buy) {
+    for s in e
+        .samples()
+        .iter()
+        .filter(|s| s.direction == BurstDirection::Buy)
+    {
         close(s.pulled_qty, 0.0);
     }
 }
@@ -248,7 +247,12 @@ fn win_sample(ts: u64, fill: f64, pulled: f64, regime: SweepRegime) -> SweepSamp
 fn sweep_window_cap_eviction_subtracts() {
     let mut w = SweepWindow::new(180_000, 3);
     for i in 0..5u64 {
-        w.push(win_sample(1_000 + i, (i + 1) as f64, 1.0, SweepRegime::Normal));
+        w.push(win_sample(
+            1_000 + i,
+            (i + 1) as f64,
+            1.0,
+            SweepRegime::Normal,
+        ));
     }
     let a = w.agg();
     assert_eq!(a.count, 3);

@@ -562,8 +562,8 @@ fn compute_sweep(
             }
         }
     }
-    let truncated = b.pre.len() >= SWEEP_SNAP_LEVELS
-        && b.pre.last().is_some_and(|l| d_of(l.0) < range_end);
+    let truncated =
+        b.pre.len() >= SWEEP_SNAP_LEVELS && b.pre.last().is_some_and(|l| d_of(l.0) < range_end);
 
     let fill = b.fill_qty;
     let vwap = b.fill_notional / fill;

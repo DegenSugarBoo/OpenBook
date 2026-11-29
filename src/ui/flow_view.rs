@@ -105,7 +105,12 @@ impl FlowView {
                 .add(egui::TextEdit::singleline(&mut self.min_notional_input).desired_width(56.0))
                 .changed()
             {
-                self.min_notional = self.min_notional_input.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+                self.min_notional = self
+                    .min_notional_input
+                    .trim()
+                    .parse::<f64>()
+                    .unwrap_or(0.0)
+                    .max(0.0);
             }
         });
         let rest = ui.available_size();
@@ -130,28 +135,65 @@ impl FlowView {
         painter.rect_filled(rect, 4.0, PANEL);
         let visible: Vec<&SweepSample> = sweeps
             .iter()
-            .filter(|s| (self.show_normal || s.regime != SweepRegime::Normal) && s.fill_notional >= self.min_notional)
+            .filter(|s| {
+                (self.show_normal || s.regime != SweepRegime::Normal)
+                    && s.fill_notional >= self.min_notional
+            })
             .collect();
         if visible.is_empty() {
-            painter.text(rect.center(), Align2::CENTER_CENTER, "No sweeps yet", FontId::proportional(11.0), LABEL);
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "No sweeps yet",
+                FontId::proportional(11.0),
+                LABEL,
+            );
             return;
         }
         let t1 = now_ms as f64;
         let t0 = t1 - crate::micro::SWEEP_WINDOW_MS as f64;
-        let max_bps = visible.iter().map(|s| s.price_move_bps).fold(0.5_f64, f64::max);
-        let max_notional = visible.iter().map(|s| s.fill_notional).fold(1.0_f64, f64::max);
+        let max_bps = visible
+            .iter()
+            .map(|s| s.price_move_bps)
+            .fold(0.5_f64, f64::max);
+        let max_notional = visible
+            .iter()
+            .map(|s| s.fill_notional)
+            .fold(1.0_f64, f64::max);
         let mid_y = rect.center().y;
-        painter.line_segment([pos2(rect.left(), mid_y), pos2(rect.right(), mid_y)], Stroke::new(1.0_f32, GRID));
-        painter.text(rect.left_top() + vec2(4.0, 2.0), Align2::LEFT_TOP, format!("+{max_bps:.1}bp buys"), FontId::monospace(9.0), LABEL);
-        painter.text(rect.left_bottom() + vec2(4.0, -2.0), Align2::LEFT_BOTTOM, format!("−{max_bps:.1}bp sells"), FontId::monospace(9.0), LABEL);
+        painter.line_segment(
+            [pos2(rect.left(), mid_y), pos2(rect.right(), mid_y)],
+            Stroke::new(1.0_f32, GRID),
+        );
+        painter.text(
+            rect.left_top() + vec2(4.0, 2.0),
+            Align2::LEFT_TOP,
+            format!("+{max_bps:.1}bp buys"),
+            FontId::monospace(9.0),
+            LABEL,
+        );
+        painter.text(
+            rect.left_bottom() + vec2(4.0, -2.0),
+            Align2::LEFT_BOTTOM,
+            format!("−{max_bps:.1}bp sells"),
+            FontId::monospace(9.0),
+            LABEL,
+        );
 
         let pos_of = |s: &SweepSample| -> Pos2 {
             let x = rect.left() + ((s.ts_ms as f64 - t0) / (t1 - t0)) as f32 * rect.width();
-            let sign = if s.direction == BurstDirection::Buy { -1.0 } else { 1.0 };
-            let y = mid_y + sign * (s.price_move_bps / max_bps) as f32 * (rect.height() * 0.45 - 6.0);
+            let sign = if s.direction == BurstDirection::Buy {
+                -1.0
+            } else {
+                1.0
+            };
+            let y =
+                mid_y + sign * (s.price_move_bps / max_bps) as f32 * (rect.height() * 0.45 - 6.0);
             pos2(x, y)
         };
-        let radius_of = |s: &SweepSample| (3.0 + 13.0 * (s.fill_notional / max_notional).sqrt() as f32).min(16.0);
+        let radius_of = |s: &SweepSample| {
+            (3.0 + 13.0 * (s.fill_notional / max_notional).sqrt() as f32).min(16.0)
+        };
 
         let hover = resp.hover_pos();
         let mut best: Option<(&SweepSample, f32)> = None;
@@ -174,7 +216,11 @@ impl FlowView {
         if let Some((s, _)) = best {
             let p = pos_of(s);
             painter.circle_stroke(p, radius_of(s) + 2.0, Stroke::new(1.0_f32, Color32::WHITE));
-            let side = if s.direction == BurstDirection::Buy { "BUY" } else { "SELL" };
+            let side = if s.direction == BurstDirection::Buy {
+                "BUY"
+            } else {
+                "SELL"
+            };
             let text = format!(
                 "{side} {} · {}\nfilled {} over {} level(s), {:.1} ticks\nVWAP {} · slip {:.2}bp\npulled {} · refilled {:.4}\nfill share {:.0}%{}",
                 regime_name(s.regime),
@@ -209,7 +255,13 @@ impl FlowView {
 fn draw_cvd(ui: &egui::Ui, rect: Rect, series: &[CvdPoint]) {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, PANEL);
-    painter.text(rect.left_top() + vec2(6.0, 4.0), Align2::LEFT_TOP, "CVD (taker buy − sell, USDT) · price", FontId::proportional(10.0), LABEL);
+    painter.text(
+        rect.left_top() + vec2(6.0, 4.0),
+        Align2::LEFT_TOP,
+        "CVD (taker buy − sell, USDT) · price",
+        FontId::proportional(10.0),
+        LABEL,
+    );
     if series.len() < 2 {
         return;
     }
@@ -223,7 +275,9 @@ fn draw_cvd(ui: &egui::Ui, rect: Rect, series: &[CvdPoint]) {
     let (plo, phi) = series
         .iter()
         .filter(|p| p.price > 0.0)
-        .fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.price), hi.max(p.price)));
+        .fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+            (lo.min(p.price), hi.max(p.price))
+        });
     let n = (series.len() - 1) as f32;
     let x = |i: usize| inner.left() + inner.width() * i as f32 / n;
     let y_cvd = |v: f64| inner.bottom() - ((v - lo) / span) as f32 * inner.height();
@@ -243,14 +297,20 @@ fn draw_cvd(ui: &egui::Ui, rect: Rect, series: &[CvdPoint]) {
         }
     }
     painter.add(egui::Shape::mesh(mesh));
-    painter.line_segment([pos2(inner.left(), zero_y), pos2(inner.right(), zero_y)], Stroke::new(1.0_f32, GRID));
+    painter.line_segment(
+        [pos2(inner.left(), zero_y), pos2(inner.right(), zero_y)],
+        Stroke::new(1.0_f32, GRID),
+    );
     let line: Vec<Pos2> = series
         .iter()
         .enumerate()
         .map(|(i, p)| pos2(x(i), y_cvd(p.cvd_notional - base)))
         .collect();
     let last = series.last().unwrap().cvd_notional - base;
-    painter.add(egui::Shape::line(line, Stroke::new(1.5_f32, if last >= 0.0 { UP } else { DOWN })));
+    painter.add(egui::Shape::line(
+        line,
+        Stroke::new(1.5_f32, if last >= 0.0 { UP } else { DOWN }),
+    ));
 
     if phi > plo {
         let pspan = phi - plo;
@@ -258,14 +318,26 @@ fn draw_cvd(ui: &egui::Ui, rect: Rect, series: &[CvdPoint]) {
             .iter()
             .enumerate()
             .filter(|(_, p)| p.price > 0.0)
-            .map(|(i, p)| pos2(x(i), inner.bottom() - ((p.price - plo) / pspan) as f32 * inner.height()))
+            .map(|(i, p)| {
+                pos2(
+                    x(i),
+                    inner.bottom() - ((p.price - plo) / pspan) as f32 * inner.height(),
+                )
+            })
             .collect();
-        painter.add(egui::Shape::line(price, Stroke::new(1.0_f32, PRICE.gamma_multiply(0.7))));
+        painter.add(egui::Shape::line(
+            price,
+            Stroke::new(1.0_f32, PRICE.gamma_multiply(0.7)),
+        ));
     }
     painter.text(
         rect.right_top() + vec2(-6.0, 4.0),
         Align2::RIGHT_TOP,
-        format!("{}{}", if last >= 0.0 { "+" } else { "−" }, compact_notional(last.abs())),
+        format!(
+            "{}{}",
+            if last >= 0.0 { "+" } else { "−" },
+            compact_notional(last.abs())
+        ),
         FontId::monospace(11.0),
         if last >= 0.0 { UP } else { DOWN },
     );
@@ -290,7 +362,11 @@ fn kpi(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) -> egui::Res
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.label(egui::RichText::new(label).color(LABEL).size(9.0).strong());
-        ui.label(egui::RichText::new(value).font(FontId::monospace(14.0)).color(color));
+        ui.label(
+            egui::RichText::new(value)
+                .font(FontId::monospace(14.0))
+                .color(color),
+        );
     })
     .response
     .interact(Sense::hover())
@@ -303,7 +379,11 @@ fn pill(ui: &mut egui::Ui, label: &str, count: u64, color: Color32) -> egui::Res
         .corner_radius(10.0)
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(format!("{label} {count}")).color(color).size(11.0));
+            ui.label(
+                egui::RichText::new(format!("{label} {count}"))
+                    .color(color)
+                    .size(11.0),
+            );
         })
         .response
         .interact(Sense::hover())

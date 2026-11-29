@@ -34,7 +34,11 @@ fn ungrouped_keeps_every_print() {
 
 #[test]
 fn min_filter_applies_after_grouping() {
-    let trades = vec![t(5, 100.0, 0.6, true), t(5, 100.0, 0.6, true), t(6, 100.0, 0.5, true)];
+    let trades = vec![
+        t(5, 100.0, 0.6, true),
+        t(5, 100.0, 0.6, true),
+        t(6, 100.0, 0.5, true),
+    ];
     let rows = build_rows(&trades, true, Some(100.0), 100);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].ts, 5);
@@ -53,7 +57,15 @@ fn cap_is_respected() {
 
 #[test]
 fn thresholds_need_a_sample_and_are_ordered() {
-    let row = |n: f64| TapeRow { ts: 0, is_buy: true, qty: 1.0, notional: n, lo: n, hi: n, prints: 1 };
+    let row = |n: f64| TapeRow {
+        ts: 0,
+        is_buy: true,
+        qty: 1.0,
+        notional: n,
+        lo: n,
+        hi: n,
+        prints: 1,
+    };
     let few: Vec<_> = (0..5).map(|i| row(i as f64)).collect();
     assert!(thresholds(&few).0.is_infinite());
     let many: Vec<_> = (1..=100).map(|i| row(i as f64)).collect();

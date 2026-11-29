@@ -103,8 +103,12 @@ impl HeatRing {
             scale_ref: 1.0,
             gamma: 1.0,
             since_rescan: 0,
-            lut_bid: (0..LUT_N).map(|i| ramp(i as f32 / (LUT_N - 1) as f32, true)).collect(),
-            lut_ask: (0..LUT_N).map(|i| ramp(i as f32 / (LUT_N - 1) as f32, false)).collect(),
+            lut_bid: (0..LUT_N)
+                .map(|i| ramp(i as f32 / (LUT_N - 1) as f32, true))
+                .collect(),
+            lut_ask: (0..LUT_N)
+                .map(|i| ramp(i as f32 / (LUT_N - 1) as f32, false))
+                .collect(),
             texture: None,
             full_dirty: true,
             dirty_slots: Vec::new(),
@@ -147,7 +151,10 @@ impl HeatRing {
 
     fn grid_bounds(&self) -> (f64, f64) {
         let half = self.bucket * 0.5;
-        (self.top - (self.rows as f64 - 1.0) * self.bucket - half, self.top + half)
+        (
+            self.top - (self.rows as f64 - 1.0) * self.bucket - half,
+            self.top + half,
+        )
     }
 
     fn needs_regrid(&self, price_min: f64, price_max: f64, tick: f64) -> bool {
@@ -176,7 +183,11 @@ impl HeatRing {
         tick: f64,
         min_qty: f64,
     ) {
-        let tick = if tick.is_finite() && tick > 0.0 { tick } else { 0.01 };
+        let tick = if tick.is_finite() && tick > 0.0 {
+            tick
+        } else {
+            0.01
+        };
         if !(price_min.is_finite() && price_max.is_finite() && price_max > price_min) {
             return;
         }
@@ -327,7 +338,8 @@ impl HeatRing {
         let Some((reference, ceiling)) = percentiles(&mut sample) else {
             return;
         };
-        let moved = |old: f32, new: f32| old <= 0.0 || ((new - old) / old).abs() > RESCALE_TOLERANCE;
+        let moved =
+            |old: f32, new: f32| old <= 0.0 || ((new - old) / old).abs() > RESCALE_TOLERANCE;
         if force || moved(self.scale_max, ceiling) || moved(self.scale_ref, reference) {
             self.scale_max = ceiling;
             self.scale_ref = reference;
@@ -354,7 +366,11 @@ impl HeatRing {
             return HEATMAP_BG;
         }
         let t = ((1.0 + cell.abs() / self.scale_ref).ln() * inv_log_max).clamp(0.0, 1.0);
-        let t = if self.gamma == 1.0 { t } else { t.powf(self.gamma) };
+        let t = if self.gamma == 1.0 {
+            t
+        } else {
+            t.powf(self.gamma)
+        };
         let i = (t * (LUT_N - 1) as f32) as usize;
         if cell > 0.0 {
             self.lut_bid[i]
@@ -379,7 +395,11 @@ impl HeatRing {
     /// Color of `t` (0..1) on the bid or ask ramp.
     pub fn ramp_color(&self, t: f32, is_bid: bool) -> Color32 {
         let i = (t.clamp(0.0, 1.0) * (LUT_N - 1) as f32) as usize;
-        if is_bid { self.lut_bid[i] } else { self.lut_ask[i] }
+        if is_bid {
+            self.lut_bid[i]
+        } else {
+            self.lut_ask[i]
+        }
     }
 
     #[cfg(test)]
@@ -405,7 +425,8 @@ impl HeatRing {
             match self.texture.as_mut() {
                 Some(t) => t.set(image, TextureOptions::NEAREST),
                 None => {
-                    self.texture = Some(ctx.load_texture("heatmap_ring", image, TextureOptions::NEAREST))
+                    self.texture =
+                        Some(ctx.load_texture("heatmap_ring", image, TextureOptions::NEAREST))
                 }
             }
             self.full_dirty = false;
@@ -463,7 +484,10 @@ impl HeatRing {
         let mut mesh = Mesh::with_texture(tex.id());
         for (i, m) in self.meta.iter().enumerate() {
             let start = m.ts as f64;
-            let end = self.meta.get(i + 1).map_or(live_end_ms.max(start), |n| n.ts as f64);
+            let end = self
+                .meta
+                .get(i + 1)
+                .map_or(live_end_ms.max(start), |n| n.ts as f64);
             if end <= t0 || start >= t1 {
                 continue;
             }
@@ -486,7 +510,10 @@ impl HeatRing {
     /// Returns `(bucket center price, qty, is_bid)`.
     pub fn sample(&self, ts_ms: f64, price: f64) -> Option<(f64, f64, bool)> {
         let row = self.row_of(price)?;
-        let idx = self.meta.partition_point(|m| (m.ts as f64) <= ts_ms).checked_sub(1)?;
+        let idx = self
+            .meta
+            .partition_point(|m| (m.ts as f64) <= ts_ms)
+            .checked_sub(1)?;
         let c = self.cells[self.meta[idx].slot * self.rows + row];
         (c != 0.0).then(|| (self.row_price(row), c.abs() as f64, c > 0.0))
     }
@@ -503,7 +530,12 @@ struct Geometry {
 }
 
 /// Bucket one depth column into `out` (signed: + bid-dominated, − ask). Returns the column max.
-fn bucket_column(geo: &Geometry, slice: &DepthSlice, out: &mut [f32], scratch: &mut [(f32, f32)]) -> f32 {
+fn bucket_column(
+    geo: &Geometry,
+    slice: &DepthSlice,
+    out: &mut [f32],
+    scratch: &mut [(f32, f32)],
+) -> f32 {
     scratch.fill((0.0, 0.0));
     for (price, qty, is_bid) in slice.levels_in_range(geo.lo, geo.hi) {
         if qty < geo.min_qty {
@@ -538,7 +570,9 @@ fn percentiles(sample: &mut [f32]) -> Option<(f32, f32)> {
     let hi = ((n as f64 - 1.0) * CEILING_PERCENTILE).round() as usize;
     let ceiling = *sample.select_nth_unstable_by(hi, f32::total_cmp).1;
     let mid = (n - 1) / 2;
-    let reference = *sample[..=hi].select_nth_unstable_by(mid.min(hi), f32::total_cmp).1;
+    let reference = *sample[..=hi]
+        .select_nth_unstable_by(mid.min(hi), f32::total_cmp)
+        .1;
     Some((reference.max(f32::MIN_POSITIVE), ceiling.max(reference)))
 }
 

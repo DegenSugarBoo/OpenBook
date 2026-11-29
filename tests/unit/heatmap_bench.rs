@@ -22,7 +22,10 @@ const VIEW_RANGE: f64 = 300.0;
 struct Lcg(u64);
 impl Lcg {
     fn next(&mut self) -> f64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.0 >> 11) as f64 / (1u64 << 53) as f64
     }
 }
@@ -37,13 +40,23 @@ fn synthetic_history() -> Vec<Arc<DepthSlice>> {
         let mut levels = Vec::with_capacity(LEVELS * 2);
         for i in (0..LEVELS).rev() {
             let wall = if i % 97 == 0 { 40.0 } else { 1.0 };
-            levels.push((best_bid - i as f64 * TICK, (rng.next() * 3.0).powi(2) * wall));
+            levels.push((
+                best_bid - i as f64 * TICK,
+                (rng.next() * 3.0).powi(2) * wall,
+            ));
         }
         for i in 0..LEVELS {
             let wall = if i % 89 == 0 { 40.0 } else { 1.0 };
-            levels.push((best_bid + (i + 1) as f64 * TICK, (rng.next() * 3.0).powi(2) * wall));
+            levels.push((
+                best_bid + (i + 1) as f64 * TICK,
+                (rng.next() * 3.0).powi(2) * wall,
+            ));
         }
-        out.push(Arc::new(DepthSlice::from_levels(1_000_000 + c as u64 * 250, &levels, LEVELS)));
+        out.push(Arc::new(DepthSlice::from_levels(
+            1_000_000 + c as u64 * 250,
+            &levels,
+            LEVELS,
+        )));
     }
     out
 }
@@ -66,7 +79,15 @@ impl Stats {
 
 fn time<F: FnMut()>(n: usize, mut f: F) -> Stats {
     f(); // warm up
-    Stats((0..n).map(|_| { let t = Instant::now(); f(); t.elapsed() }).collect())
+    Stats(
+        (0..n)
+            .map(|_| {
+                let t = Instant::now();
+                f();
+                t.elapsed()
+            })
+            .collect(),
+    )
 }
 
 fn view_bounds(slices: &[Arc<DepthSlice>]) -> (f64, f64, f64, f64) {
@@ -84,7 +105,10 @@ fn view_bounds(slices: &[Arc<DepthSlice>]) -> (f64, f64, f64, f64) {
 fn heatmap_bench() {
     let slices = synthetic_history();
     let (t0, t1, pmin, pmax) = view_bounds(&slices);
-    println!("\n== heatmap render: {COLS} columns × {} levels, {IMG_W}×{IMG_H} view ==", LEVELS * 2);
+    println!(
+        "\n== heatmap render: {COLS} columns × {} levels, {IMG_W}×{IMG_H} view ==",
+        LEVELS * 2
+    );
 
     // Old path: what ran on every new column (4/s) and every zoom/pan frame.
     let old = time(30, || {
@@ -138,8 +162,17 @@ fn heatmap_bench() {
         let _ = ctx.run_pass(Default::default(), |ctx| {
             ring.sync(&live, mid - half, mid + half, TICK, 0.0);
             let painter = ctx.layer_painter(egui::LayerId::background());
-            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(IMG_W as f32, IMG_H as f32));
-            ring.paint(&painter, rect, t0, next_ts as f64, next_ts as f64 + 120.0, mid - half, mid + half);
+            let rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(IMG_W as f32, IMG_H as f32));
+            ring.paint(
+                &painter,
+                rect,
+                t0,
+                next_ts as f64,
+                next_ts as f64 + 120.0,
+                mid - half,
+                mid + half,
+            );
         });
     })
     .report("new: per frame while zooming (sync + mesh)");
@@ -190,7 +223,11 @@ mod legacy {
                 let row = ((price_max - price) / span * h as f64) as usize;
                 if row < h {
                     let i = si * h + row;
-                    if is_bid { bid[i] += qty as f32 } else { ask[i] += qty as f32 }
+                    if is_bid {
+                        bid[i] += qty as f32
+                    } else {
+                        ask[i] += qty as f32
+                    }
                     max_q = max_q.max(bid[i] + ask[i]);
                 }
             }
@@ -206,7 +243,11 @@ mod legacy {
                 while cursor + 1 < n {
                     let a = (slices[cursor].timestamp_ms as i128 - t as i128).unsigned_abs();
                     let b = (slices[cursor + 1].timestamp_ms as i128 - t as i128).unsigned_abs();
-                    if b <= a { cursor += 1 } else { break }
+                    if b <= a {
+                        cursor += 1
+                    } else {
+                        break;
+                    }
                 }
                 for y in 0..h {
                     let i = cursor * h + y;
@@ -223,14 +264,27 @@ mod legacy {
     fn color(intensity: f64, is_bid: bool) -> Color32 {
         let t = intensity.clamp(0.0, 1.0) as f32;
         let stops: [(f32, [u8; 3]); 5] = if is_bid {
-            [(0.0, [5, 10, 5]), (0.2, [0, 60, 30]), (0.5, [0, 180, 120]), (0.8, [180, 230, 80]), (1.0, [255, 255, 220])]
+            [
+                (0.0, [5, 10, 5]),
+                (0.2, [0, 60, 30]),
+                (0.5, [0, 180, 120]),
+                (0.8, [180, 230, 80]),
+                (1.0, [255, 255, 220]),
+            ]
         } else {
-            [(0.0, [10, 5, 5]), (0.2, [60, 0, 20]), (0.5, [180, 30, 60]), (0.8, [230, 160, 50]), (1.0, [255, 255, 220])]
+            [
+                (0.0, [10, 5, 5]),
+                (0.2, [60, 0, 20]),
+                (0.5, [180, 30, 60]),
+                (0.8, [230, 160, 50]),
+                (1.0, [255, 255, 220]),
+            ]
         };
         for w in stops.windows(2) {
             if t <= w[1].0 {
                 let s = (t - w[0].0) / (w[1].0 - w[0].0);
-                let m = |i: usize| (w[0].1[i] as f32 + (w[1].1[i] as f32 - w[0].1[i] as f32) * s) as u8;
+                let m =
+                    |i: usize| (w[0].1[i] as f32 + (w[1].1[i] as f32 - w[0].1[i] as f32) * s) as u8;
                 return Color32::from_rgb(m(0), m(1), m(2));
             }
         }

@@ -103,7 +103,12 @@ fn ofi_windows_evict_by_exchange_time() {
     // Each update adds +1 bid qty -> OFI +1.
     for i in 1..=20u64 {
         let q = 1.0 + i as f64;
-        m.on_depth(&book(&[(100.0, q)], &[(100.1, 1.0)]), i * 1000, i * 1000, 0.1);
+        m.on_depth(
+            &book(&[(100.0, q)], &[(100.1, 1.0)]),
+            i * 1000,
+            i * 1000,
+            0.1,
+        );
     }
     let s = m.snapshot();
     // 10 s window at t=20000: events with ts >= 10000 => 11 events.
@@ -125,7 +130,9 @@ fn cvd_signs_and_series() {
     m.on_trade(&tr(2_000, 102.0, 1.0, true, 3, 3));
     let s = m.snapshot();
     let ser = &s.cvd_series;
-    assert!(ser.windows(2).all(|w| w[1].ts_ms - w[0].ts_ms == CVD_SAMPLE_MS));
+    assert!(ser
+        .windows(2)
+        .all(|w| w[1].ts_ms - w[0].ts_ms == CVD_SAMPLE_MS));
     // Sample at 1750 is before the 2000 trade.
     let p = ser.iter().find(|p| p.ts_ms == 1750).unwrap();
     close(p.cvd_qty, 1.5);

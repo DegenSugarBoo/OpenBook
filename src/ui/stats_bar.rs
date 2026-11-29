@@ -52,7 +52,11 @@ impl StatsBar {
         let k = 1.0 - (-dt / TAU_GAUGE).exp();
         let m = &state.metrics;
 
-        let mid = if m.touch.valid { m.touch.mid } else { state.mid_price };
+        let mid = if m.touch.valid {
+            m.touch.mid
+        } else {
+            state.mid_price
+        };
         if mid > 0.0 && self.last_mid > 0.0 && (mid - self.last_mid).abs() > f64::EPSILON {
             self.flash_up = mid > self.last_mid;
             self.flash_at = Some(now);
@@ -64,7 +68,11 @@ impl StatsBar {
         self.imbalance += (band.imbalance as f32 - self.imbalance) * k;
         let flow = m.flow[1];
         let total = flow.buy_notional + flow.sell_notional;
-        let share = if total > 0.0 { (flow.buy_notional / total) as f32 } else { 0.5 };
+        let share = if total > 0.0 {
+            (flow.buy_notional / total) as f32
+        } else {
+            0.5
+        };
         self.buy_share += (share - self.buy_share) * k;
 
         let mut animating = (band.imbalance as f32 - self.imbalance).abs() > 1e-3
@@ -254,12 +262,17 @@ fn chip(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui)) -> egu
             });
         })
         .response;
-    ui.ctx().data_mut(|d| d.insert_temp(width_id, resp.rect.width()));
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(width_id, resp.rect.width()));
     resp.interact(Sense::hover())
 }
 
 fn mono(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) {
-    ui.label(egui::RichText::new(text).font(FontId::monospace(size)).color(color));
+    ui.label(
+        egui::RichText::new(text)
+            .font(FontId::monospace(size))
+            .color(color),
+    );
 }
 
 fn signed_color(v: f64, dead: f64) -> Color32 {
@@ -285,10 +298,21 @@ fn gauge(ui: &mut egui::Ui, frac: f32, width: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 8.0), Sense::hover());
     let p = ui.painter();
     let split = rect.left() + rect.width() * frac.clamp(0.0, 1.0);
-    p.rect_filled(Rect::from_min_max(rect.min, pos2(split, rect.bottom())), 2.0, UP.gamma_multiply(0.85));
-    p.rect_filled(Rect::from_min_max(pos2(split, rect.top()), rect.max), 2.0, DOWN.gamma_multiply(0.85));
+    p.rect_filled(
+        Rect::from_min_max(rect.min, pos2(split, rect.bottom())),
+        2.0,
+        UP.gamma_multiply(0.85),
+    );
+    p.rect_filled(
+        Rect::from_min_max(pos2(split, rect.top()), rect.max),
+        2.0,
+        DOWN.gamma_multiply(0.85),
+    );
     p.line_segment(
-        [pos2(rect.center().x, rect.top() - 1.0), pos2(rect.center().x, rect.bottom() + 1.0)],
+        [
+            pos2(rect.center().x, rect.top() - 1.0),
+            pos2(rect.center().x, rect.bottom() + 1.0),
+        ],
         Stroke::new(1.0_f32, Color32::from_white_alpha(90)),
     );
 }
@@ -301,7 +325,9 @@ fn cvd_window(series: &[CvdPoint], window_ms: u64) -> (f64, &[CvdPoint]) {
     let cut = last.ts_ms.saturating_sub(window_ms);
     let start = series.partition_point(|p| p.ts_ms < cut);
     let window = &series[start..];
-    let delta = window.first().map_or(0.0, |f| last.cvd_notional - f.cvd_notional);
+    let delta = window
+        .first()
+        .map_or(0.0, |f| last.cvd_notional - f.cvd_notional);
     (delta, window)
 }
 
@@ -310,9 +336,9 @@ fn sparkline(ui: &mut egui::Ui, series: &[CvdPoint], width: f32) {
     if series.len() < 2 {
         return;
     }
-    let (lo, hi) = series
-        .iter()
-        .fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.cvd_notional), hi.max(p.cvd_notional)));
+    let (lo, hi) = series.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+        (lo.min(p.cvd_notional), hi.max(p.cvd_notional))
+    });
     let span = (hi - lo).max(1e-9);
     let n = series.len() as f32 - 1.0;
     let pts: Vec<egui::Pos2> = series
@@ -326,8 +352,10 @@ fn sparkline(ui: &mut egui::Ui, series: &[CvdPoint], width: f32) {
         })
         .collect();
     let rising = series.last().unwrap().cvd_notional >= series[0].cvd_notional;
-    ui.painter()
-        .add(egui::Shape::line(pts, Stroke::new(1.3_f32, if rising { UP } else { DOWN })));
+    ui.painter().add(egui::Shape::line(
+        pts,
+        Stroke::new(1.3_f32, if rising { UP } else { DOWN }),
+    ));
 }
 
 fn band_tooltip(ui: &mut egui::Ui, m: &MetricsSnapshot) {

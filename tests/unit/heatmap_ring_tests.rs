@@ -76,7 +76,9 @@ fn evicted_history_columns_are_dropped() {
 #[test]
 fn ring_overwrites_oldest_when_full() {
     let mut ring = HeatRing::new(4, 512);
-    let all: Vec<_> = (0..10).map(|i| slice(1_000 + i * 250, 100.0, 1.0)).collect();
+    let all: Vec<_> = (0..10)
+        .map(|i| slice(1_000 + i * 250, 100.0, 1.0))
+        .collect();
     ring.sync(&all[..1], 99.0, 101.0, 0.1, 0.0);
     ring.sync(&all, 99.0, 101.0, 0.1, 0.0);
     assert_eq!(ring.column_count(), 4);
@@ -111,7 +113,8 @@ fn upload_and_paint_run_headless() {
         ring.sync(&slices, 99.0, 101.0, 0.1, 0.0);
         ring.upload(ctx);
         let painter = ctx.layer_painter(eframe::egui::LayerId::background());
-        let rect = eframe::egui::Rect::from_min_size(Default::default(), eframe::egui::vec2(200.0, 100.0));
+        let rect =
+            eframe::egui::Rect::from_min_size(Default::default(), eframe::egui::vec2(200.0, 100.0));
         ring.paint(&painter, rect, 900.0, 1_600.0, 1_600.0, 99.0, 101.0);
     });
 }

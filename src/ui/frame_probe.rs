@@ -31,7 +31,8 @@ impl FrameProbe {
             self.cpu_ms.push(cpu * 1e3);
         }
         if let Some(last) = self.last_frame {
-            self.interval_ms.push(now.duration_since(last).as_secs_f32() * 1e3);
+            self.interval_ms
+                .push(now.duration_since(last).as_secs_f32() * 1e3);
         }
         self.last_frame = Some(now);
         if now.duration_since(self.last_report) >= REPORT_EVERY && !self.cpu_ms.is_empty() {

@@ -268,7 +268,10 @@ impl HeatmapView {
         }
 
         let now = self.exchange_now(state);
-        let oldest = state.depth_slices.first().map_or(now, |s| s.timestamp_ms as f64);
+        let oldest = state
+            .depth_slices
+            .first()
+            .map_or(now, |s| s.timestamp_ms as f64);
         let span_ms = (now - oldest).max(MIN_WINDOW_MS);
         let moved = self.ease(dt, state);
 
@@ -300,8 +303,14 @@ impl HeatmapView {
         };
         let data = Rect::from_min_max(plot.min, pos2(plot.right() - strip_w, plot.bottom()));
         let strip = Rect::from_min_max(pos2(data.right(), plot.top()), plot.max);
-        let y_axis = Rect::from_min_max(pos2(plot.right(), plot.top()), pos2(outer.right(), plot.bottom()));
-        let x_axis = Rect::from_min_max(pos2(plot.left(), plot.bottom()), pos2(data.right(), outer.bottom()));
+        let y_axis = Rect::from_min_max(
+            pos2(plot.right(), plot.top()),
+            pos2(outer.right(), plot.bottom()),
+        );
+        let x_axis = Rect::from_min_max(
+            pos2(plot.left(), plot.bottom()),
+            pos2(data.right(), outer.bottom()),
+        );
 
         let painter = ui.painter_at(outer);
         let map = Mapping {
@@ -314,13 +323,22 @@ impl HeatmapView {
 
         // Heatmap body.
         self.ring.set_gamma(self.contrast);
-        self.ring
-            .sync(&state.depth_slices, pmin, pmax, state.tick_size, self.min_qty);
+        self.ring.sync(
+            &state.depth_slices,
+            pmin,
+            pmax,
+            state.tick_size,
+            self.min_qty,
+        );
         self.ring.upload(ui.ctx());
         let data_painter = painter.with_clip_rect(data);
-        self.ring.paint(&data_painter, data, t0, t1, now, pmin, pmax);
+        self.ring
+            .paint(&data_painter, data, t0, t1, now, pmin, pmax);
 
-        let price_step = nice_price_step(self.shown.range / (plot.height() as f64 / 56.0).max(1.0), state.tick_size);
+        let price_step = nice_price_step(
+            self.shown.range / (plot.height() as f64 / 56.0).max(1.0),
+            state.tick_size,
+        );
         let time_step = nice_time_step(window / (data.width() as f64 / 110.0).max(1.0));
         draw_grid(&data_painter, &map, price_step, time_step);
 
@@ -335,7 +353,13 @@ impl HeatmapView {
         // Live book profile strip.
         painter.rect_filled(strip, 0.0, PANEL);
         let profile_moving = if self.show_profile {
-            self.draw_profile(&painter.with_clip_rect(strip), strip, &map, state, dt as f32)
+            self.draw_profile(
+                &painter.with_clip_rect(strip),
+                strip,
+                &map,
+                state,
+                dt as f32,
+            )
         } else {
             false
         };
@@ -349,7 +373,13 @@ impl HeatmapView {
         if let Some(p) = last_price {
             let y = map.y(p);
             if (plot.top()..=plot.bottom()).contains(&y) {
-                dashed_hline(&painter, data.left(), plot.right(), y, Color32::from_rgba_unmultiplied(255, 196, 60, 90));
+                dashed_hline(
+                    &painter,
+                    data.left(),
+                    plot.right(),
+                    y,
+                    Color32::from_rgba_unmultiplied(255, 196, 60, 90),
+                );
             }
         }
 
@@ -426,8 +456,18 @@ impl HeatmapView {
         if !typing && ui.rect_contains_pointer(outer) {
             let keys = ui.input(|i| {
                 use egui::Key;
-                [Key::L, Key::T, Key::B, Key::I, Key::K, Key::Equals, Key::Minus, Key::OpenBracket, Key::CloseBracket]
-                    .map(|k| i.key_pressed(k))
+                [
+                    Key::L,
+                    Key::T,
+                    Key::B,
+                    Key::I,
+                    Key::K,
+                    Key::Equals,
+                    Key::Minus,
+                    Key::OpenBracket,
+                    Key::CloseBracket,
+                ]
+                .map(|k| i.key_pressed(k))
             });
             let [live, trades, bbo, impact, book, zoom_in, zoom_out, softer, harder] = keys;
             if live {
@@ -438,7 +478,8 @@ impl HeatmapView {
             self.show_impact ^= impact;
             self.show_profile ^= book;
             if zoom_in || zoom_out {
-                self.zoom_time(if zoom_in { 56.0 } else { -56.0 }, None, span_ms); // ~1.25x per press
+                self.zoom_time(if zoom_in { 56.0 } else { -56.0 }, None, span_ms);
+                // ~1.25x per press
             }
             if softer || harder {
                 let c = (self.contrast.log2() + if harder { 0.25 } else { -0.25 }).clamp(-1.5, 1.5);
@@ -465,7 +506,13 @@ impl HeatmapView {
         if let Some(p) = last_price {
             let y = map.y(p);
             if (plot.top()..=plot.bottom()).contains(&y) {
-                badge(&painter, pos2(y_axis.left() + 2.0, y), &format_price(p, state.price_decimals), ACCENT, Color32::BLACK);
+                badge(
+                    &painter,
+                    pos2(y_axis.left() + 2.0, y),
+                    &format_price(p, state.price_decimals),
+                    ACCENT,
+                    Color32::BLACK,
+                );
             }
         }
 
@@ -510,7 +557,9 @@ impl HeatmapView {
             ui.toggle_value(&mut self.show_bubbles, "Trades");
             ui.toggle_value(&mut self.show_bbo, "BBO");
             ui.toggle_value(&mut self.show_impact, "Impact")
-                .on_hover_text("Mark on the price axis where a market order of the Market Impact size would fill");
+                .on_hover_text(
+                "Mark on the price axis where a market order of the Market Impact size would fill",
+            );
             ui.toggle_value(&mut self.show_profile, "Book");
             ui.separator();
             let (lo, hi) = self.ring.scale();
@@ -551,7 +600,13 @@ impl HeatmapView {
         ));
     }
 
-    fn draw_bubbles(&mut self, painter: &egui::Painter, map: &Mapping, state: &StateSnapshot, now: f64) {
+    fn draw_bubbles(
+        &mut self,
+        painter: &egui::Painter,
+        map: &Mapping,
+        state: &StateSnapshot,
+        now: f64,
+    ) {
         let trades = state.trades.as_ref();
         let start = trades.partition_point(|t| (t.0 as f64) < map.t0 - 500.0);
         let visible = &trades[start..];
@@ -581,12 +636,15 @@ impl HeatmapView {
         let mut drawn = 0;
         let mut acc: Option<(Pos2, f64, bool, f64)> = None; // pos, notional, is_buy, newest ts
         let flush = |acc: Option<(Pos2, f64, bool, f64)>, drawn: &mut usize| {
-            let Some((pos, notional, is_buy, ts)) = acc else { return };
+            let Some((pos, notional, is_buy, ts)) = acc else {
+                return;
+            };
             if *drawn >= MAX_BUBBLES {
                 return;
             }
             *drawn += 1;
-            let mut r = (BUBBLE_REF_RADIUS * ((notional / reference).sqrt() as f32)).clamp(1.6, BUBBLE_MAX_RADIUS);
+            let mut r = (BUBBLE_REF_RADIUS * ((notional / reference).sqrt() as f32))
+                .clamp(1.6, BUBBLE_MAX_RADIUS);
             let age = now - ts;
             if age < BUBBLE_POP_MS {
                 let s = (age.max(0.0) / BUBBLE_POP_MS) as f32;
@@ -616,7 +674,9 @@ impl HeatmapView {
             let pos = pos2(map.x(ts as f64), map.y(price));
             let notional = price * qty;
             match acc.as_mut() {
-                Some((p, n, b, t)) if *b == is_buy && (p.x - pos.x).abs() < 2.0 && (p.y - pos.y).abs() < 1.5 => {
+                Some((p, n, b, t))
+                    if *b == is_buy && (p.x - pos.x).abs() < 2.0 && (p.y - pos.y).abs() < 1.5 =>
+                {
                     *n += notional;
                     *t = ts as f64;
                 }
@@ -631,7 +691,14 @@ impl HeatmapView {
 
     /// Current book as horizontal bars beside the live edge. Bars ease toward the
     /// latest book so updates read as motion, not flicker.
-    fn draw_profile(&mut self, painter: &egui::Painter, strip: Rect, map: &Mapping, state: &StateSnapshot, dt: f32) -> bool {
+    fn draw_profile(
+        &mut self,
+        painter: &egui::Painter,
+        strip: Rect,
+        map: &Mapping,
+        state: &StateSnapshot,
+        dt: f32,
+    ) -> bool {
         let rows = ((strip.height() / PROFILE_ROW_PX).floor() as usize).max(1);
         if self.profile.len() != rows {
             self.profile = vec![(0.0, 0.0); rows];
@@ -667,7 +734,8 @@ impl HeatmapView {
         for (cur, tgt) in self.profile.iter_mut().zip(&self.profile_target) {
             let nb = cur.0 + (tgt.0 - cur.0) * k;
             let na = cur.1 + (tgt.1 - cur.1) * k;
-            moving |= (nb - cur.0).abs() > 1e-4 * (1.0 + tgt.0) || (na - cur.1).abs() > 1e-4 * (1.0 + tgt.1);
+            moving |= (nb - cur.0).abs() > 1e-4 * (1.0 + tgt.0)
+                || (na - cur.1).abs() > 1e-4 * (1.0 + tgt.1);
             *cur = (nb, na);
             max_now = max_now.max(tgt.0.max(tgt.1));
         }
@@ -685,7 +753,10 @@ impl HeatmapView {
             let t = self.ring.intensity(q).max(0.35);
             let color = self.ring.ramp_color(t, is_bid);
             painter.rect_filled(
-                Rect::from_min_max(pos2(strip.left() + 1.0, y0), pos2(strip.left() + 1.0 + len, y0 + row_h - 0.6)),
+                Rect::from_min_max(
+                    pos2(strip.left() + 1.0, y0),
+                    pos2(strip.left() + 1.0 + len, y0 + row_h - 0.6),
+                ),
                 0.0,
                 color,
             );
@@ -722,32 +793,73 @@ impl HeatmapView {
             let label = format_time(t, 0.0);
             let galley = painter.layout_no_wrap(label, FontId::monospace(10.0), Color32::WHITE);
             let w = galley.size().x + 8.0;
-            let r = Rect::from_center_size(pos2(p.x.clamp(x_axis.left() + w / 2.0, x_axis.right() - w / 2.0), x_axis.center().y), vec2(w, X_AXIS_H - 2.0));
+            let r = Rect::from_center_size(
+                pos2(
+                    p.x.clamp(x_axis.left() + w / 2.0, x_axis.right() - w / 2.0),
+                    x_axis.center().y,
+                ),
+                vec2(w, X_AXIS_H - 2.0),
+            );
             painter.rect_filled(r, 3.0, Color32::from_rgb(60, 68, 82));
-            painter.galley(r.min + vec2(4.0, (r.height() - galley.size().y) / 2.0), galley, Color32::WHITE);
+            painter.galley(
+                r.min + vec2(4.0, (r.height() - galley.size().y) / 2.0),
+                galley,
+                Color32::WHITE,
+            );
             if let Some((bucket_price, qty, is_bid)) = self.ring.sample(t, price) {
-                lines.push(format!("{} {}", if is_bid { "Bid" } else { "Ask" }, format_price(bucket_price, state.price_decimals)));
+                lines.push(format!(
+                    "{} {}",
+                    if is_bid { "Bid" } else { "Ask" },
+                    format_price(bucket_price, state.price_decimals)
+                ));
                 lines.push(format!("Size  {}", compact_qty(qty)));
                 lines.push(format!("Value {}", compact_notional(qty * bucket_price)));
             }
             lines.push(format_time(t, 1.0));
         } else if strip.contains(p) {
-            let (lo, hi) = (price - self.shown.range / 400.0, price + self.shown.range / 400.0);
-            let bid: f64 = state.bids.iter().take_while(|l| l.0 >= lo).filter(|l| l.0 <= hi).map(|l| l.1).sum();
-            let ask: f64 = state.asks.iter().take_while(|l| l.0 <= hi).filter(|l| l.0 >= lo).map(|l| l.1).sum();
+            let (lo, hi) = (
+                price - self.shown.range / 400.0,
+                price + self.shown.range / 400.0,
+            );
+            let bid: f64 = state
+                .bids
+                .iter()
+                .take_while(|l| l.0 >= lo)
+                .filter(|l| l.0 <= hi)
+                .map(|l| l.1)
+                .sum();
+            let ask: f64 = state
+                .asks
+                .iter()
+                .take_while(|l| l.0 <= hi)
+                .filter(|l| l.0 >= lo)
+                .map(|l| l.1)
+                .sum();
             lines.push("Live book".into());
             if bid > 0.0 {
-                lines.push(format!("Bid {}  {}", compact_qty(bid), compact_notional(bid * price)));
+                lines.push(format!(
+                    "Bid {}  {}",
+                    compact_qty(bid),
+                    compact_notional(bid * price)
+                ));
             }
             if ask > 0.0 {
-                lines.push(format!("Ask {}  {}", compact_qty(ask), compact_notional(ask * price)));
+                lines.push(format!(
+                    "Ask {}  {}",
+                    compact_qty(ask),
+                    compact_notional(ask * price)
+                ));
             }
         }
         if lines.is_empty() {
             return;
         }
         let text = lines.join("\n");
-        let galley = painter.layout_no_wrap(text, FontId::monospace(10.5), Color32::from_rgb(225, 230, 236));
+        let galley = painter.layout_no_wrap(
+            text,
+            FontId::monospace(10.5),
+            Color32::from_rgb(225, 230, 236),
+        );
         let size = galley.size() + vec2(12.0, 10.0);
         let mut origin = p + vec2(14.0, 14.0);
         if origin.x + size.x > plot.right() {
@@ -758,11 +870,22 @@ impl HeatmapView {
         }
         let r = Rect::from_min_size(origin, size);
         painter.rect_filled(r, 5.0, Color32::from_rgba_unmultiplied(14, 18, 24, 235));
-        painter.rect_stroke(r, 5.0, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            r,
+            5.0,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+            egui::StrokeKind::Inside,
+        );
         painter.galley(r.min + vec2(6.0, 5.0), galley, Color32::WHITE);
     }
 
-    fn draw_status(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, data: Rect, state: &StateSnapshot) {
+    fn draw_status(
+        &mut self,
+        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        data: Rect,
+        state: &StateSnapshot,
+    ) {
         let mut x = data.right() - 8.0;
         let y = data.top() + 8.0;
         let chip = |ui: &mut egui::Ui, x: &mut f32, text: &str, fg: Color32, id: &str| -> bool {
@@ -773,16 +896,33 @@ impl HeatmapView {
             let resp = ui.interact(r, ui.make_persistent_id(id), Sense::click());
             let bg = if resp.hovered() { 210 } else { 175 };
             painter.rect_filled(r, 9.0, Color32::from_rgba_unmultiplied(16, 20, 28, bg));
-            painter.rect_stroke(r, 9.0, Stroke::new(1.0_f32, fg.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                r,
+                9.0,
+                Stroke::new(1.0_f32, fg.gamma_multiply(0.45)),
+                egui::StrokeKind::Inside,
+            );
             painter.galley(r.min + vec2(7.0, 3.0), galley, fg);
             resp.clicked()
         };
         if self.is_live() {
             let pulse = ((unix_ms() / 1000.0 * std::f64::consts::PI).sin() * 0.25 + 0.75) as f32;
-            chip(ui, &mut x, "● LIVE", Color32::from_rgb(74, 222, 128).gamma_multiply(pulse.max(0.6)), "chip_live");
+            chip(
+                ui,
+                &mut x,
+                "● LIVE",
+                Color32::from_rgb(74, 222, 128).gamma_multiply(pulse.max(0.6)),
+                "chip_live",
+            );
         } else {
             let behind = self.target.offset_ms / 1000.0;
-            if chip(ui, &mut x, &format!("⏸ −{behind:.1}s · Go live"), ACCENT, "chip_paused") {
+            if chip(
+                ui,
+                &mut x,
+                &format!("⏸ −{behind:.1}s · Go live"),
+                ACCENT,
+                "chip_paused",
+            ) {
                 self.target.offset_ms = 0.0;
             }
         }
@@ -806,7 +946,8 @@ impl Mapping {
         self.data.left() + (((t - self.t0) / (self.t1 - self.t0)) * self.data.width() as f64) as f32
     }
     fn y(&self, p: f64) -> f32 {
-        self.data.top() + (((self.pmax - p) / (self.pmax - self.pmin)) * self.data.height() as f64) as f32
+        self.data.top()
+            + (((self.pmax - p) / (self.pmax - self.pmin)) * self.data.height() as f64) as f32
     }
     fn price(&self, y: f32) -> f64 {
         self.pmax - ((y - self.data.top()) / self.data.height()) as f64 * (self.pmax - self.pmin)
@@ -821,13 +962,19 @@ fn draw_grid(painter: &egui::Painter, map: &Mapping, price_step: f64, time_step:
     let mut p = (map.pmin / price_step).ceil() * price_step;
     while p <= map.pmax {
         let y = map.y(p).round() + 0.5;
-        painter.line_segment([pos2(map.data.left(), y), pos2(map.data.right(), y)], stroke);
+        painter.line_segment(
+            [pos2(map.data.left(), y), pos2(map.data.right(), y)],
+            stroke,
+        );
         p += price_step;
     }
     let mut t = (map.t0 / time_step).ceil() * time_step;
     while t <= map.t1 {
         let x = map.x(t);
-        painter.line_segment([pos2(x, map.data.top()), pos2(x, map.data.bottom())], stroke);
+        painter.line_segment(
+            [pos2(x, map.data.top()), pos2(x, map.data.bottom())],
+            stroke,
+        );
         t += time_step;
     }
 }
@@ -845,7 +992,11 @@ fn draw_liquidations(painter: &egui::Painter, map: &Mapping, state: &StateSnapsh
         }
         let (x, y) = (map.x(t), map.y(l.price));
         let r = (3.5 + (l.notional / 2_000.0).sqrt() as f32 * 0.6).min(16.0);
-        let (c, dir) = if l.is_long_liq { (LONG_LIQ, 1.0) } else { (SHORT_LIQ, -1.0) };
+        let (c, dir) = if l.is_long_liq {
+            (LONG_LIQ, 1.0)
+        } else {
+            (SHORT_LIQ, -1.0)
+        };
         let pts = vec![
             pos2(x - r, y - dir * r * 0.6),
             pos2(x + r, y - dir * r * 0.6),
@@ -902,8 +1053,14 @@ fn draw_bbo(painter: &egui::Painter, map: &Mapping, state: &StateSnapshot, now: 
             emit(&mut ask_pts, x0, x1, state.asks.first().map(|l| l.0));
         }
     }
-    painter.add(egui::Shape::line(bid_pts, Stroke::new(1.2_f32, BID_LINE.gamma_multiply(0.85))));
-    painter.add(egui::Shape::line(ask_pts, Stroke::new(1.2_f32, ASK_LINE.gamma_multiply(0.85))));
+    painter.add(egui::Shape::line(
+        bid_pts,
+        Stroke::new(1.2_f32, BID_LINE.gamma_multiply(0.85)),
+    ));
+    painter.add(egui::Shape::line(
+        ask_pts,
+        Stroke::new(1.2_f32, ASK_LINE.gamma_multiply(0.85)),
+    ));
 }
 
 /// Market impact on the price axis: for each side, a bar from the touch to the
@@ -913,8 +1070,18 @@ fn draw_impact(painter: &egui::Painter, axis: Rect, map: &Mapping, state: &State
     const BUY: Color32 = Color32::from_rgb(52, 211, 153);
     const SELL: Color32 = Color32::from_rgb(251, 113, 133);
     let sides = [
-        (&state.buy_impact, state.asks.first().map(|l| l.0), BUY, 0.0_f32),
-        (&state.sell_impact, state.bids.first().map(|l| l.0), SELL, 5.0_f32),
+        (
+            &state.buy_impact,
+            state.asks.first().map(|l| l.0),
+            BUY,
+            0.0_f32,
+        ),
+        (
+            &state.sell_impact,
+            state.bids.first().map(|l| l.0),
+            SELL,
+            5.0_f32,
+        ),
     ];
     for (imp, touch, color, dx) in sides {
         let Some(touch) = touch else { continue };
@@ -925,11 +1092,17 @@ fn draw_impact(painter: &egui::Painter, axis: Rect, map: &Mapping, state: &State
         let (y0, y1) = (map.y(touch), map.y(imp.worst_fill_price));
         let (top, bot) = (y0.min(y1).max(axis.top()), y0.max(y1).min(axis.bottom()));
         if top < bot {
-            painter.line_segment([pos2(x, top), pos2(x, bot)], Stroke::new(3.0, color.gamma_multiply(0.55)));
+            painter.line_segment(
+                [pos2(x, top), pos2(x, bot)],
+                Stroke::new(3.0, color.gamma_multiply(0.55)),
+            );
         }
         let ya = map.y(imp.avg_fill_price);
         if (axis.top()..=axis.bottom()).contains(&ya) {
-            painter.line_segment([pos2(x - 2.0, ya), pos2(x + 7.0, ya)], Stroke::new(1.5, color));
+            painter.line_segment(
+                [pos2(x - 2.0, ya), pos2(x + 7.0, ya)],
+                Stroke::new(1.5, color),
+            );
         }
         if !imp.fully_filled && (axis.top()..=axis.bottom()).contains(&y1) {
             // The visible book ran out before the order was filled.
@@ -945,7 +1118,13 @@ fn draw_price_axis(painter: &egui::Painter, axis: Rect, map: &Mapping, step: f64
         let y = map.y(p);
         if y > axis.top() + 6.0 && y < axis.bottom() - 6.0 {
             painter.line_segment([pos2(axis.left(), y), pos2(axis.left() + 4.0, y)], tick);
-            painter.text(pos2(axis.left() + 7.0, y), Align2::LEFT_CENTER, format_price(p, decimals), FontId::monospace(10.0), AXIS_TEXT);
+            painter.text(
+                pos2(axis.left() + 7.0, y),
+                Align2::LEFT_CENTER,
+                format_price(p, decimals),
+                FontId::monospace(10.0),
+                AXIS_TEXT,
+            );
         }
         p += step;
     }
@@ -958,7 +1137,13 @@ fn draw_time_axis(painter: &egui::Painter, axis: Rect, map: &Mapping, step: f64)
         let x = map.x(t);
         if x > axis.left() + 24.0 && x < axis.right() - 24.0 {
             painter.line_segment([pos2(x, axis.top()), pos2(x, axis.top() + 3.0)], tick);
-            painter.text(pos2(x, axis.top() + 3.0), Align2::CENTER_TOP, format_time(t, step), FontId::monospace(10.0), AXIS_TEXT);
+            painter.text(
+                pos2(x, axis.top() + 3.0),
+                Align2::CENTER_TOP,
+                format_time(t, step),
+                FontId::monospace(10.0),
+                AXIS_TEXT,
+            );
         }
         t += step;
     }
@@ -993,15 +1178,22 @@ pub(super) fn nice_price_step(raw: f64, tick: f64) -> f64 {
     let m = (raw / tick).max(1.0);
     let p = 10f64.powf(m.log10().floor());
     let f = m / p;
-    let step = [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().find(|&s| f <= s).unwrap_or(10.0);
+    let step = [1.0, 2.0, 2.5, 5.0, 10.0]
+        .into_iter()
+        .find(|&s| f <= s)
+        .unwrap_or(10.0);
     tick * step * p
 }
 
 pub(super) fn nice_time_step(raw_ms: f64) -> f64 {
     const STEPS: [f64; 13] = [
-        100.0, 250.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0, 15_000.0, 30_000.0, 60_000.0, 120_000.0, 300_000.0, 600_000.0,
+        100.0, 250.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0, 15_000.0, 30_000.0, 60_000.0,
+        120_000.0, 300_000.0, 600_000.0,
     ];
-    STEPS.into_iter().find(|&s| s >= raw_ms).unwrap_or(600_000.0)
+    STEPS
+        .into_iter()
+        .find(|&s| s >= raw_ms)
+        .unwrap_or(600_000.0)
 }
 
 /// `HH:MM:SS`, with milliseconds when the step is under a second.

@@ -14,13 +14,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-mod heatmap_view;
-mod ladder_view;
-mod tape_view;
 mod flow_view;
 mod frame_probe;
+mod heatmap_view;
+mod ladder_view;
 mod stats_bar;
-
+mod tape_view;
 
 const BID_COLOR: egui::Color32 = egui::Color32::from_rgb(0, 200, 80);
 const BID_BRIGHT: egui::Color32 = egui::Color32::from_rgb(50, 255, 100);
@@ -127,7 +126,10 @@ fn conn_label(state: &StateSnapshot) -> (egui::Color32, String) {
         ConnState::Live => (egui::Color32::from_rgb(52, 211, 153), "● Live".into()),
         ConnState::Connecting => (amber, "◌ Connecting".into()),
         ConnState::Syncing => (amber, "◌ Syncing book".into()),
-        ConnState::Reconnecting { attempt, retry_at_ms } => {
+        ConnState::Reconnecting {
+            attempt,
+            retry_at_ms,
+        } => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64);

@@ -170,19 +170,29 @@ impl TapeView {
             );
         });
         let min = if self.min_enabled {
-            self.min_input.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+            self.min_input
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
         } else {
             None
         };
 
-        let stale = self.cache.as_ref().is_none_or(|c| {
-            c.epoch != state.trade_epoch || c.group != self.group || c.min != min
-        });
+        let stale = self
+            .cache
+            .as_ref()
+            .is_none_or(|c| c.epoch != state.trade_epoch || c.group != self.group || c.min != min);
         if stale {
             let rows = build_rows(&state.trades, self.group, min, MAX_ROWS);
             // Thresholds come from the unfiltered tape so a filter doesn't move them.
             let (big, whale) = if min.is_some() {
-                thresholds(&build_rows(&state.trades, self.group, None, THRESHOLD_SAMPLE))
+                thresholds(&build_rows(
+                    &state.trades,
+                    self.group,
+                    None,
+                    THRESHOLD_SAMPLE,
+                ))
             } else {
                 thresholds(&rows)
             };
@@ -244,10 +254,34 @@ impl TapeView {
         let cols = Columns::new(hdr);
         let p = ui.painter();
         let hf = FontId::proportional(10.0);
-        p.text(pos2(cols.time, hdr.center().y), Align2::LEFT_CENTER, "TIME", hf.clone(), LABEL);
-        p.text(pos2(cols.price_r, hdr.center().y), Align2::RIGHT_CENTER, "PRICE", hf.clone(), LABEL);
-        p.text(pos2(cols.size_r, hdr.center().y), Align2::RIGHT_CENTER, "SIZE", hf.clone(), LABEL);
-        p.text(pos2(cols.value_r, hdr.center().y), Align2::RIGHT_CENTER, "VALUE", hf, LABEL);
+        p.text(
+            pos2(cols.time, hdr.center().y),
+            Align2::LEFT_CENTER,
+            "TIME",
+            hf.clone(),
+            LABEL,
+        );
+        p.text(
+            pos2(cols.price_r, hdr.center().y),
+            Align2::RIGHT_CENTER,
+            "PRICE",
+            hf.clone(),
+            LABEL,
+        );
+        p.text(
+            pos2(cols.size_r, hdr.center().y),
+            Align2::RIGHT_CENTER,
+            "SIZE",
+            hf.clone(),
+            LABEL,
+        );
+        p.text(
+            pos2(cols.value_r, hdr.center().y),
+            Align2::RIGHT_CENTER,
+            "VALUE",
+            hf,
+            LABEL,
+        );
 
         let arrivals = &self.arrivals;
         egui::ScrollArea::vertical()
@@ -273,7 +307,10 @@ impl TapeView {
                             as f32;
                         let w = row.width() * 0.45 * f * f;
                         p.rect_filled(
-                            Rect::from_min_max(pos2(row.right() - w, row.top() + 1.0), pos2(row.right(), row.bottom() - 1.0)),
+                            Rect::from_min_max(
+                                pos2(row.right() - w, row.top() + 1.0),
+                                pos2(row.right(), row.bottom() - 1.0),
+                            ),
                             0.0,
                             c.gamma_multiply(0.10),
                         );
@@ -310,13 +347,23 @@ impl TapeView {
                     } else {
                         format!("{} ", format_price(r.lo, state.price_decimals))
                     };
-                    p.text(pos2(cols.price_r, y), Align2::RIGHT_CENTER, price, font.clone(), text_c);
+                    p.text(
+                        pos2(cols.price_r, y),
+                        Align2::RIGHT_CENTER,
+                        price,
+                        font.clone(),
+                        text_c,
+                    );
                     p.text(
                         pos2(cols.size_r, y),
                         Align2::RIGHT_CENTER,
                         compact_qty(r.qty),
                         font.clone(),
-                        if tier > 0 { VALUE } else { VALUE.gamma_multiply(0.75) },
+                        if tier > 0 {
+                            VALUE
+                        } else {
+                            VALUE.gamma_multiply(0.75)
+                        },
                     );
                     p.text(
                         pos2(cols.value_r, y),

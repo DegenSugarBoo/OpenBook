@@ -53,7 +53,12 @@ fn compact_formats() {
 fn eased_price_zoom_keeps_cursor_anchor_fixed() {
     let mut v = HeatmapView::new();
     v.follow_price = false;
-    v.shown = View { center: 100.0, range: 10.0, offset_ms: 0.0, window_ms: 60_000.0 };
+    v.shown = View {
+        center: 100.0,
+        range: 10.0,
+        offset_ms: 0.0,
+        window_ms: 60_000.0,
+    };
     v.target = v.shown;
     let f = 0.2_f64; // cursor 20% down from the top
     let price_at = |view: &View| view.center + view.range * (0.5 - f);
