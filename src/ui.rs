@@ -37,6 +37,8 @@ const PICKER_MAX_ROWS: usize = 8;
 const REPAINT_MS_IDLE: u64 = 66;
 const REPAINT_MS_ACTIVE: u64 = 16;
 const INTERACTION_DECAY_MS: u64 = 200;
+/// Converts axis drag pixels into the wheel-delta units `wheel_zoom_factor` expects.
+const AXIS_DRAG_ZOOM_GAIN: f32 = 1.5;
 
 struct FillKillTimeDomain<'a> {
     start_ms: u64,
@@ -425,6 +427,35 @@ impl OrderBookApp {
         );
         spawn_ticker_task(Arc::clone(&picker_state), Arc::clone(&ticker_shutdown));
 
+        Self::from_parts(
+            shared,
+            shutdown_flag,
+            picker_state,
+            ticker_shutdown,
+            dock_tree,
+            pane_tile_ids,
+            layout_store,
+            active_profile_idx,
+            persist_layout_store_on_next_frame,
+        )
+    }
+
+    /// Builds the app around already-created shared state, without touching the
+    /// network. `new` spawns the feeds first; tests call this directly.
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        shared: Arc<Mutex<SharedState>>,
+        shutdown_flag: Arc<AtomicBool>,
+        picker_state: Arc<Mutex<PickerSharedState>>,
+        ticker_shutdown: Arc<AtomicBool>,
+        dock_tree: egui_tiles::Tree<PaneKind>,
+        pane_tile_ids: HashMap<PaneKind, egui_tiles::TileId>,
+        layout_store: LayoutStoreV2,
+        active_profile_idx: usize,
+        persist_layout_store_on_next_frame: bool,
+    ) -> Self {
+        let default_symbol = "btcusdt".to_string();
+        let default_bin = 1.0;
         Self {
             shared,
             shutdown_flag,
@@ -3324,7 +3355,23 @@ impl OrderBookApp {
 
                 let y_axis_rect =
                     egui::Rect::from_min_size(axis_rect.min, egui::vec2(y_axis_w, heatmap_h));
-                ui.allocate_rect(y_axis_rect, egui::Sense::hover());
+                // Drag the price scale up/down to stretch/squeeze it (TradingView-style).
+                let y_axis_response = ui
+                    .allocate_rect(y_axis_rect, egui::Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                if y_axis_response.dragged() {
+                    let drag_y = y_axis_response.drag_delta().y;
+                    if drag_y != 0.0 {
+                        // Up = zoom in, down = zoom out; anchored at the view center.
+                        self.apply_price_zoom_at_cursor(
+                            -drag_y * AXIS_DRAG_ZOOM_GAIN,
+                            None,
+                            axis_rect,
+                            heatmap_h,
+                            state.tick_size,
+                        );
+                    }
+                }
                 let (y_axis_scroll, pointer) =
                     ui.input(|i| (i.smooth_scroll_delta.y, i.pointer.hover_pos()));
                 if y_axis_scroll != 0.0 && ui.rect_contains_pointer(y_axis_rect) {
@@ -3348,7 +3395,8 @@ impl OrderBookApp {
         // X-axis labels (time)
         ui.horizontal(|ui| {
             let (axis_rect, axis_response) =
-                ui.allocate_exact_size(egui::vec2(heatmap_w, x_axis_h), egui::Sense::hover());
+                ui.allocate_exact_size(egui::vec2(heatmap_w, x_axis_h), egui::Sense::drag());
+            let axis_response = axis_response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
             let axis_data_w = (heatmap_w - Self::live_strip_width(heatmap_w)).max(1.0);
             let time_span = (view_time_end - view_time_start).max(1.0);
             let num_labels = 6;
@@ -3375,7 +3423,22 @@ impl OrderBookApp {
             } else {
                 axis_scroll.x
             };
-            if axis_response.hovered() && axis_scroll_delta != 0.0 {
+            // Drag the time scale left/right to stretch/squeeze it, anchored at the
+            // right (newest) edge.
+            if axis_response.dragged() {
+                let drag_x = axis_response.drag_delta().x;
+                if drag_x != 0.0 {
+                    let axis_data_rect =
+                        egui::Rect::from_min_size(axis_rect.min, egui::vec2(axis_data_w, x_axis_h));
+                    self.apply_time_zoom_at_cursor(
+                        drag_x * AXIS_DRAG_ZOOM_GAIN,
+                        None,
+                        axis_data_rect,
+                        total_span_secs,
+                    );
+                }
+            }
+            if axis_scroll_delta != 0.0 && ui.rect_contains_pointer(axis_rect) {
                 let axis_data_rect =
                     egui::Rect::from_min_size(axis_rect.min, egui::vec2(axis_data_w, x_axis_h));
                 self.apply_time_zoom_at_cursor(

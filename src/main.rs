@@ -179,7 +179,7 @@ async fn ticker_ws_loop(
             break;
         }
 
-        let ws_url = "wss://fstream.binance.com/stream?streams=!miniTicker@arr";
+        let ws_url = format!("{BINANCE_FSTREAM_MARKET}?streams=!miniTicker@arr");
         let ws_result = connect_async(ws_url).await;
         let (ws_stream, _) = match ws_result {
             Ok(stream) => stream,
@@ -316,6 +316,66 @@ fn current_time_ms_u64() -> u64 {
         .as_millis() as u64
 }
 
+const BINANCE_FSTREAM_PUBLIC: &str = "wss://fstream.binance.com/public/stream";
+const BINANCE_FSTREAM_MARKET: &str = "wss://fstream.binance.com/market/stream";
+
+/// Reads one combined-stream socket and routes depth updates and trades to their
+/// channels. The socket is read unsplit so tungstenite can answer server pings.
+async fn read_market_stream<S>(
+    mut ws: S,
+    tx: tokio::sync::mpsc::Sender<WsDepthUpdate>,
+    trade_tx: tokio::sync::mpsc::Sender<Trade>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    while let Some(msg_result) = ws.next().await {
+        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let text = match msg_result {
+            Ok(Message::Text(text)) => text,
+            Ok(Message::Close(_)) | Err(_) => break,
+            _ => continue,
+        };
+        let Ok(wrapper) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let (Some(stream), Some(data)) = (
+            wrapper.get("stream").and_then(|s| s.as_str()),
+            wrapper.get("data"),
+        ) else {
+            continue;
+        };
+        if stream.contains("@depth") {
+            if let Ok(update) = serde_json::from_value::<WsDepthUpdate>(data.clone()) {
+                if tx.send(update).await.is_err() {
+                    break;
+                }
+            }
+        } else if stream.contains("@aggTrade") {
+            let Ok(agg_trade) = serde_json::from_value::<WsAggTrade>(data.clone()) else {
+                continue;
+            };
+            if let (Ok(price), Ok(quantity)) = (
+                agg_trade.price.parse::<f64>(),
+                agg_trade.quantity.parse::<f64>(),
+            ) {
+                let trade = Trade {
+                    timestamp_ms: agg_trade.trade_time,
+                    received_at_ms: current_time_ms_u64(),
+                    price,
+                    quantity,
+                    is_buy: !agg_trade.is_buyer_maker,
+                };
+                if trade_tx.send(trade).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 async fn ws_loop(
     symbol: String,
     _bucket_size: f64,
@@ -328,22 +388,21 @@ async fn ws_loop(
         state.status_msg = format!("Connecting to {}...", symbol.to_uppercase());
     }
 
-    let ws_url = format!(
-        "wss://fstream.binance.com/stream?streams={}@depth@100ms/{}@aggTrade",
-        symbol, symbol
-    );
+    // Binance split the USD-M futures streams: depth is served on /public and
+    // trades on /market. The legacy combined /stream endpoint no longer
+    // delivers aggTrade, which left the tape, TPS and trade bubbles empty.
+    let depth_url = format!("{BINANCE_FSTREAM_PUBLIC}?streams={symbol}@depth@100ms");
+    let trade_url = format!("{BINANCE_FSTREAM_MARKET}?streams={symbol}@aggTrade");
 
-    let ws_result = connect_async(&ws_url).await;
-    let (ws_stream, _) = match ws_result {
-        Ok(s) => s,
-        Err(e) => {
-            let mut state = shared.lock().unwrap();
-            state.status_msg = format!("WebSocket error: {}", e);
-            return;
-        }
-    };
-
-    let (_write, mut read) = ws_stream.split();
+    let (depth_ws, trade_ws) =
+        match tokio::try_join!(connect_async(&depth_url), connect_async(&trade_url)) {
+            Ok(((depth_ws, _), (trade_ws, _))) => (depth_ws, trade_ws),
+            Err(e) => {
+                let mut state = shared.lock().unwrap();
+                state.status_msg = format!("WebSocket error: {}", e);
+                return;
+            }
+        };
 
     {
         let mut state = shared.lock().unwrap();
@@ -354,58 +413,18 @@ async fn ws_loop(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<WsDepthUpdate>(2048);
     let (trade_tx, mut trade_rx) = tokio::sync::mpsc::channel::<Trade>(8192);
 
-    let tx_clone = tx.clone();
-    let trade_tx_clone = trade_tx.clone();
-    let shutdown_ws = Arc::clone(&shutdown_flag);
-    tokio::spawn(async move {
-        while let Some(msg_result) = read.next().await {
-            if shutdown_ws.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-            match msg_result {
-                Ok(Message::Text(text)) => {
-                    if let Ok(wrapper) = serde_json::from_str::<serde_json::Value>(&text) {
-                        if let Some(stream) = wrapper.get("stream").and_then(|s| s.as_str()) {
-                            if let Some(data) = wrapper.get("data") {
-                                if stream.contains("@depth") {
-                                    if let Ok(update) =
-                                        serde_json::from_value::<WsDepthUpdate>(data.clone())
-                                    {
-                                        if tx_clone.send(update).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                } else if stream.contains("@aggTrade") {
-                                    if let Ok(agg_trade) =
-                                        serde_json::from_value::<WsAggTrade>(data.clone())
-                                    {
-                                        if let (Ok(price), Ok(qty)) = (
-                                            agg_trade.price.parse::<f64>(),
-                                            agg_trade.quantity.parse::<f64>(),
-                                        ) {
-                                            let trade = Trade {
-                                                timestamp_ms: agg_trade.trade_time,
-                                                received_at_ms: current_time_ms_u64(),
-                                                price,
-                                                quantity: qty,
-                                                is_buy: !agg_trade.is_buyer_maker,
-                                            };
-                                            if trade_tx_clone.send(trade).await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(Message::Close(_)) => break,
-                Err(_) => break,
-                _ => {}
-            }
-        }
-    });
+    tokio::spawn(read_market_stream(
+        depth_ws,
+        tx.clone(),
+        trade_tx.clone(),
+        Arc::clone(&shutdown_flag),
+    ));
+    tokio::spawn(read_market_stream(
+        trade_ws,
+        tx.clone(),
+        trade_tx.clone(),
+        Arc::clone(&shutdown_flag),
+    ));
 
     tokio::time::sleep(Duration::from_millis(300)).await;
 
