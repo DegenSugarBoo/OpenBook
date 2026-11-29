@@ -2,8 +2,7 @@ use crate::micro::{
     BurstDirection, CumulativeSample, FillKillKpis, FillKillSample, RatioValue, ROLLING_WINDOW_MS,
 };
 use crate::models::{
-    DepthSlice, MarketImpact, PickerSharedState, PickerStatus,
-    SharedState, HISTORY_MAX_AGE_MS,
+    DepthSlice, MarketImpact, PickerSharedState, PickerStatus, SharedState, HISTORY_MAX_AGE_MS,
 };
 use crate::workspace::{
     build_default_tree, ensure_all_panes, migrate_legacy_prefs, migrate_v1_store,
@@ -13,7 +12,6 @@ use crate::workspace::{
 };
 use crate::{spawn_ticker_task, spawn_ws_task};
 use eframe::egui;
-use ordered_float::OrderedFloat;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -205,6 +203,52 @@ struct TapeRow {
     notional_usd: f64,
 }
 
+/// Human label for the rolling window ("3m", "90s"), derived from `ROLLING_WINDOW_MS`.
+fn format_window_label(window_ms: u64) -> String {
+    let secs = window_ms / 1000;
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}s", secs)
+    }
+}
+
+fn rolling_window_label() -> String {
+    format_window_label(ROLLING_WINDOW_MS)
+}
+
+/// Aggregate book levels into ladder buckets using integer tick indexes.
+/// Bids round down and asks round up to the bucket, so the ladder never looks crossed.
+/// Returns at most `max_rows` rows, best price first (bids descending, asks ascending).
+fn aggregate_ladder(
+    levels: &[(f64, f64)],
+    bucket_size: f64,
+    tick_size: f64,
+    round_up: bool,
+    max_rows: usize,
+) -> Vec<(f64, f64)> {
+    if !(tick_size.is_finite() && tick_size > 0.0 && bucket_size.is_finite() && bucket_size > 0.0) {
+        return Vec::new();
+    }
+    let bucket_ticks = ((bucket_size / tick_size).round() as i64).max(1);
+    let mut buckets: BTreeMap<i64, f64> = BTreeMap::new();
+    for &(price, qty) in levels {
+        let tick_idx = (price / tick_size).round() as i64;
+        let bucket_idx = if round_up {
+            -(-tick_idx).div_euclid(bucket_ticks)
+        } else {
+            tick_idx.div_euclid(bucket_ticks)
+        };
+        *buckets.entry(bucket_idx).or_insert(0.0) += qty;
+    }
+    let to_row = |(&idx, &qty): (&i64, &f64)| ((idx * bucket_ticks) as f64 * tick_size, qty);
+    if round_up {
+        buckets.iter().take(max_rows).map(to_row).collect()
+    } else {
+        buckets.iter().rev().take(max_rows).map(to_row).collect()
+    }
+}
+
 fn format_price(value: f64, decimals: usize) -> String {
     format!("{:.*}", decimals, value)
 }
@@ -288,7 +332,6 @@ pub struct OrderBookApp {
     bin_width_input: String,
     active_symbol: String,
     active_bin_width: f64,
-    ws_running: bool,
     impact_notional_usd: f64,
     impact_notional_input: String,
     impact_side_is_buy: bool,
@@ -421,7 +464,6 @@ impl OrderBookApp {
         // Start WS immediately
         spawn_ws_task(
             default_symbol.clone(),
-            default_bin,
             Arc::clone(&shared),
             Arc::clone(&shutdown_flag),
         );
@@ -496,7 +538,6 @@ impl OrderBookApp {
             bin_width_input: "1".to_string(),
             active_symbol: default_symbol,
             active_bin_width: default_bin,
-            ws_running: true,
             impact_notional_usd: 10_000.0,
             impact_notional_input: "10000".to_string(),
             impact_side_is_buy: true,
@@ -537,7 +578,7 @@ impl OrderBookApp {
             heatmap_grid_rows: 0,
             desync_reconnect_deadline: None,
             last_interaction_time: Instant::now(),
-            show_perf_overlay: true,
+            show_perf_overlay: false,
             perf_stats: PerfStats::new(),
         }
     }
@@ -586,11 +627,9 @@ impl OrderBookApp {
 
         spawn_ws_task(
             symbol,
-            bin_width,
             Arc::clone(&self.shared),
             Arc::clone(&self.shutdown_flag),
         );
-        self.ws_running = true;
     }
 
     fn recompute_picker_list(&mut self) {
@@ -762,14 +801,15 @@ impl eframe::App for OrderBookApp {
         self.persist_layout_store(storage);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         self.shutdown_flag
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.ticker_shutdown
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = &root_ui.ctx().clone();
         let frame_start = Instant::now();
 
         let repaint_ms =
@@ -780,10 +820,6 @@ impl eframe::App for OrderBookApp {
             };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
         self.perf_stats.set_repaint_target_ms(repaint_ms as f64);
-
-        if let Ok(val) = self.impact_notional_input.trim().parse::<f64>() {
-            self.impact_notional_usd = val.max(0.0);
-        }
 
         let state = {
             let mut shared = self.shared.lock().unwrap();
@@ -868,7 +904,7 @@ impl eframe::App for OrderBookApp {
             }
         }
 
-        let popup_id = egui::Id::new("symbol_picker_popup");
+        let popup_id = egui::Id::unique("symbol_picker_popup");
         let mut picker_input_rect: Option<egui::Rect> = None;
         let mut picker_popup_rect: Option<egui::Rect> = None;
         let mut symbol_has_focus = false;
@@ -883,7 +919,7 @@ impl eframe::App for OrderBookApp {
         let mut persist_layout_store_now = false;
 
         // Top panel: controls + status
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+        egui::Panel::top("header").show(root_ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -1119,7 +1155,7 @@ impl eframe::App for OrderBookApp {
             let mut create_clicked = false;
             let mut cancel_clicked = false;
             egui::Window::new("Save Layout As")
-                .id(egui::Id::new("layout_save_as_modal"))
+                .id(egui::Id::unique("layout_save_as_modal"))
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
                 .resizable(false)
@@ -1165,7 +1201,7 @@ impl eframe::App for OrderBookApp {
             let mut rename_clicked = false;
             let mut cancel_clicked = false;
             egui::Window::new("Rename Layout")
-                .id(egui::Id::new("layout_rename_modal"))
+                .id(egui::Id::unique("layout_rename_modal"))
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
                 .resizable(false)
@@ -1218,7 +1254,7 @@ impl eframe::App for OrderBookApp {
                 .map(|profile| profile.name.as_str())
                 .unwrap_or(DEFAULT_LAYOUT_PROFILE_NAME);
             egui::Window::new("Delete Layout")
-                .id(egui::Id::new("layout_delete_modal"))
+                .id(egui::Id::unique("layout_delete_modal"))
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
                 .resizable(false)
@@ -1548,7 +1584,7 @@ impl eframe::App for OrderBookApp {
         }
 
         // Stats bar
-        egui::TopBottomPanel::top("stats_bar").show(ctx, |ui| {
+        egui::Panel::top("stats_bar").show(root_ui, |ui| {
             let spread = state.spread;
             let mid = state.mid_price;
             let spread_pct = if mid > 0.0 {
@@ -1607,10 +1643,10 @@ impl eframe::App for OrderBookApp {
 
         let mut dock_tree = std::mem::replace(
             &mut self.dock_tree,
-            egui_tiles::Tree::empty("workspace_tmp"),
+            egui_tiles::Tree::empty(egui::Id::unique("workspace_tmp")),
         );
         let mut tree_edited = false;
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(root_ui, |ui| {
             let mut renderer = AppPaneRenderer {
                 app: self,
                 state: &state,
@@ -1685,29 +1721,20 @@ impl OrderBookApp {
     fn render_order_book_vertical(&self, ui: &mut egui::Ui, state: &StateSnapshot) {
         let bucket_size = self.active_bin_width;
 
-        // Aggregate into buckets
-        let mut bid_buckets: BTreeMap<OrderedFloat<f64>, f64> = BTreeMap::new();
-        for &(price, qty) in state.bids.iter() {
-            let bucket = (price / bucket_size).floor() * bucket_size;
-            *bid_buckets.entry(OrderedFloat(bucket)).or_insert(0.0) += qty;
-        }
-        let bids: Vec<(f64, f64)> = bid_buckets
-            .iter()
-            .rev()
-            .take(DEPTH_LEVELS)
-            .map(|(p, &q)| (p.0, q))
-            .collect();
-
-        let mut ask_buckets: BTreeMap<OrderedFloat<f64>, f64> = BTreeMap::new();
-        for &(price, qty) in state.asks.iter() {
-            let bucket = (price / bucket_size).floor() * bucket_size;
-            *ask_buckets.entry(OrderedFloat(bucket)).or_insert(0.0) += qty;
-        }
-        let asks: Vec<(f64, f64)> = ask_buckets
-            .iter()
-            .take(DEPTH_LEVELS)
-            .map(|(p, &q)| (p.0, q))
-            .collect();
+        let bids = aggregate_ladder(
+            &state.bids,
+            bucket_size,
+            state.tick_size,
+            false,
+            DEPTH_LEVELS,
+        );
+        let asks = aggregate_ladder(
+            &state.asks,
+            bucket_size,
+            state.tick_size,
+            true,
+            DEPTH_LEVELS,
+        );
 
         let max_qty = bids
             .iter()
@@ -2184,25 +2211,37 @@ impl OrderBookApp {
 
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                egui::RichText::new(format!("5m Fill {:.3}", kpis.cum_fill_qty))
-                    .color(CYAN_COLOR)
-                    .small(),
+                egui::RichText::new(format!(
+                    "{} Fill {:.3}",
+                    rolling_window_label(),
+                    kpis.cum_fill_qty
+                ))
+                .color(CYAN_COLOR)
+                .small(),
             );
             ui.label(
-                egui::RichText::new(format!("5m Kill {:.3}", kpis.cum_kill_qty))
-                    .color(AMBER_COLOR)
-                    .small(),
+                egui::RichText::new(format!(
+                    "{} Kill {:.3}",
+                    rolling_window_label(),
+                    kpis.cum_kill_qty
+                ))
+                .color(AMBER_COLOR)
+                .small(),
             );
             ui.label(
-                egui::RichText::new(format!("5m F:K {}", ratio_text))
+                egui::RichText::new(format!("{} F:K {}", rolling_window_label(), ratio_text))
                     .color(ratio_color)
                     .small()
                     .strong(),
             );
             ui.label(
-                egui::RichText::new(format!("5m Net {:.3}", kpis.cum_net_qty))
-                    .color(net_color)
-                    .small(),
+                egui::RichText::new(format!(
+                    "{} Net {:.3}",
+                    rolling_window_label(),
+                    kpis.cum_net_qty
+                ))
+                .color(net_color)
+                .small(),
             );
             ui.label(
                 egui::RichText::new(format!("Overfill {:.1}%", kpis.overfill_pct))
@@ -2407,7 +2446,7 @@ impl OrderBookApp {
         painter.text(
             egui::pos2(rect.left() + 8.0, rect.top() + 6.0),
             egui::Align2::LEFT_TOP,
-            "Rolling 5m",
+            format!("Rolling {}", rolling_window_label()),
             egui::FontId::proportional(10.0),
             egui::Color32::GRAY,
         );
@@ -2428,7 +2467,7 @@ impl OrderBookApp {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Collecting 5m series...",
+                format!("Collecting {} series...", rolling_window_label()),
                 egui::FontId::proportional(11.0),
                 DIM_GRAY,
             );
@@ -2447,7 +2486,7 @@ impl OrderBookApp {
             let y = plot.top() + (i as f32 / 3.0) * plot.height();
             painter.line_segment(
                 [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(32, 36, 44)),
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(32, 36, 44)),
             );
         }
 
@@ -2468,7 +2507,7 @@ impl OrderBookApp {
         painter.text(
             egui::pos2(plot.left(), plot.bottom() + 3.0),
             egui::Align2::LEFT_TOP,
-            "5m ago",
+            format!("{} ago", rolling_window_label()),
             egui::FontId::proportional(9.0),
             DIM_GRAY,
         );
@@ -2500,13 +2539,13 @@ impl OrderBookApp {
         if fill_points.len() >= 2 {
             painter.add(egui::Shape::line(
                 fill_points,
-                egui::Stroke::new(1.8, CYAN_COLOR),
+                egui::Stroke::new(1.8_f32, CYAN_COLOR),
             ));
         }
         if kill_points.len() >= 2 {
             painter.add(egui::Shape::line(
                 kill_points,
-                egui::Stroke::new(1.8, AMBER_COLOR),
+                egui::Stroke::new(1.8_f32, AMBER_COLOR),
             ));
         }
 
@@ -2542,7 +2581,7 @@ impl OrderBookApp {
             if x >= plot.left() && x <= plot.right() {
                 painter.line_segment(
                     [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 130, 150)),
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 130, 150)),
                 );
             }
         }
@@ -2587,9 +2626,9 @@ impl OrderBookApp {
             let frac = (y_level as f64 + EVENT_LOG_RANGE) / (2.0 * EVENT_LOG_RANGE);
             let y = plot.bottom() - frac as f32 * plot.height();
             let stroke = if y_level == 0 {
-                egui::Stroke::new(1.2, egui::Color32::from_rgb(70, 90, 120))
+                egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(70, 90, 120))
             } else {
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(32, 36, 44))
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(32, 36, 44))
             };
             painter.line_segment(
                 [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
@@ -2612,7 +2651,7 @@ impl OrderBookApp {
         painter.text(
             egui::pos2(plot.left(), plot.bottom() + 3.0),
             egui::Align2::LEFT_TOP,
-            "5m ago",
+            format!("{} ago", rolling_window_label()),
             egui::FontId::proportional(9.0),
             DIM_GRAY,
         );
@@ -2686,7 +2725,11 @@ impl OrderBookApp {
                 };
                 painter.circle_filled(point, radius, side_color.linear_multiply(0.9));
                 if self.fill_kill_highlight_overfill && sample.overfill {
-                    painter.circle_stroke(point, radius + 1.4, egui::Stroke::new(1.0, AMBER_COLOR));
+                    painter.circle_stroke(
+                        point,
+                        radius + 1.4_f32,
+                        egui::Stroke::new(1.0_f32, AMBER_COLOR),
+                    );
                 }
             }
         }
@@ -2733,7 +2776,7 @@ impl OrderBookApp {
                         egui::pos2(x, plot.top() - 16.0),
                         egui::pos2(x, plot.bottom()),
                     ],
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 130, 150)),
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 130, 150)),
                 );
             }
         }
@@ -3082,7 +3125,7 @@ impl OrderBookApp {
                         let pointer_color = egui::Color32::from_rgb(255, 200, 50);
                         ui.painter().line_segment(
                             [egui::pos2(px, py), egui::pos2(rect.right(), py)],
-                            egui::Stroke::new(1.5, pointer_color),
+                            egui::Stroke::new(1.5_f32, pointer_color),
                         );
                     }
                 }
@@ -3351,7 +3394,7 @@ impl OrderBookApp {
                                 egui::pos2(axis_rect.left(), y),
                                 egui::pos2(axis_rect.left() + 6.0, y),
                             ],
-                            egui::Stroke::new(1.5, badge_color),
+                            egui::Stroke::new(1.5_f32, badge_color),
                         );
 
                         // Price badge

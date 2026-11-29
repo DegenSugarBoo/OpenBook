@@ -126,7 +126,7 @@ pub fn build_default_tree() -> Tree<PaneKind> {
     let root = tiles.insert_horizontal_tile(vec![left, right]);
     set_linear_shares(&mut tiles, root, &[(left, 0.74), (right, 0.26)]);
 
-    Tree::new("workspace", root, tiles)
+    Tree::new(egui::Id::unique("workspace"), root, tiles)
 }
 
 fn set_linear_shares(tiles: &mut Tiles<PaneKind>, tile_id: TileId, shares: &[(TileId, f32)]) {

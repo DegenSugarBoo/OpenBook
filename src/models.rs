@@ -44,7 +44,6 @@ pub struct ExchangeSymbolInfo {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-#[allow(dead_code)]
 pub struct WsDepthUpdate {
     #[serde(rename = "e")]
     pub event_type: String,
@@ -473,24 +472,11 @@ impl DepthColumnHistory {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-#[allow(dead_code)]
 pub struct WsAggTrade {
-    #[serde(rename = "e")]
-    pub event_type: String,
-    #[serde(rename = "E")]
-    pub event_time: u64,
-    #[serde(rename = "s")]
-    pub symbol: String,
-    #[serde(rename = "a")]
-    pub agg_trade_id: u64,
     #[serde(rename = "p")]
     pub price: String,
     #[serde(rename = "q")]
     pub quantity: String,
-    #[serde(rename = "f")]
-    pub first_trade_id: u64,
-    #[serde(rename = "l")]
-    pub last_trade_id: u64,
     #[serde(rename = "T")]
     pub trade_time: u64,
     #[serde(rename = "m")]
@@ -501,10 +487,7 @@ pub struct WsAggTrade {
 /// Stream: wss://fstream.binance.com/stream?streams=!miniTicker@arr
 /// Each message is a JSON array of these objects.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 pub struct WsMiniTicker {
-    #[serde(rename = "e")]
-    pub event_type: String,
     #[serde(rename = "E")]
     pub event_time: u64,
     #[serde(rename = "s")]
@@ -513,12 +496,6 @@ pub struct WsMiniTicker {
     pub close_price: String,
     #[serde(rename = "o")]
     pub open_price: String,
-    #[serde(rename = "h")]
-    pub high_price: String,
-    #[serde(rename = "l")]
-    pub low_price: String,
-    #[serde(rename = "v")]
-    pub base_volume: String,
     #[serde(rename = "q")]
     pub quote_volume: String,
 }

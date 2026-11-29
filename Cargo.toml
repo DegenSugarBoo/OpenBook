@@ -11,17 +11,22 @@ default = []
 dhat-heap = ["dep:dhat"]
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = { version = "0.21", features = ["native-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 futures-util = "0.3"
-ordered-float = "4.0"
-reqwest = { version = "0.11", features = ["json", "native-tls"] }
-eframe = { version = "0.33", features = ["persistence"] }
-egui_tiles = { version = "0.14", features = ["serde"] }
+ordered-float = "5"
+reqwest = { version = "0.13", features = ["json"] }
+eframe = { version = "0.37", features = ["persistence"] }
+egui_tiles = { version = "0.18", features = ["serde"] }
 dhat = { version = "0.3", optional = true }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [profile.release]
 opt-level = 3
 lto = true
+
+[dev-dependencies]
+ron = "0.12"

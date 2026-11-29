@@ -251,7 +251,11 @@ fn depth_column_captures_book_at_that_moment() {
     let second: Vec<_> = history.columns[1].iter_levels().collect();
     assert_eq!(
         second,
-        vec![(100.0, 10.0, true), (101.0, 3.0, false), (102.0, 4.0, false)]
+        vec![
+            (100.0, 10.0, true),
+            (101.0, 3.0, false),
+            (102.0, 4.0, false)
+        ]
     );
     assert_eq!(history.columns[1].bids_len, 1);
 }
