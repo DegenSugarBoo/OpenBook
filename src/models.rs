@@ -1,3 +1,4 @@
+use crate::metrics::MetricsEngine;
 use crate::micro::{CumulativeSample, FillKillSample, MicroMetrics};
 use ordered_float::OrderedFloat;
 use serde::Deserialize;
@@ -703,6 +704,17 @@ pub struct Trade {
     pub price: f64,
     pub quantity: f64,
     pub is_buy: bool,
+    /// aggTrade `f`: first underlying trade id merged into this record.
+    pub first_id: u64,
+    /// aggTrade `l`: last underlying trade id merged into this record.
+    pub last_id: u64,
+}
+
+impl Trade {
+    /// Real number of executions merged into this aggTrade record (`l - f + 1`).
+    pub fn trade_count(&self) -> u64 {
+        self.last_id.saturating_sub(self.first_id) + 1
+    }
 }
 
 #[derive(Clone)]
@@ -784,6 +796,7 @@ pub struct SharedState {
     pub fill_kill_epoch: u64,
     pub cumulative_epoch: u64,
     pub micro_metrics: MicroMetrics,
+    pub metrics: MetricsEngine,
     pub snapshot_trade_epoch: u64,
     pub snapshot_depth_history_epoch: u64,
     pub snapshot_fill_kill_epoch: u64,
@@ -817,6 +830,7 @@ impl SharedState {
             fill_kill_epoch: 0,
             cumulative_epoch: 0,
             micro_metrics: MicroMetrics::default(),
+            metrics: MetricsEngine::new(),
             snapshot_trade_epoch: u64::MAX,
             snapshot_depth_history_epoch: u64::MAX,
             snapshot_fill_kill_epoch: u64::MAX,

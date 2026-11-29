@@ -1,3 +1,4 @@
+mod metrics;
 mod micro;
 mod models;
 mod ui;
@@ -268,6 +269,13 @@ fn apply_depth_update(state: &mut SharedState, update: &WsDepthUpdate) {
         .order_book
         .prune_to_max_levels(ORDER_BOOK_MAX_LEVELS_PER_SIDE);
     state.depth_epoch = state.depth_epoch.wrapping_add(1);
+    // Metrics hook: post-update book + exchange event time + local receive time.
+    state.metrics.on_depth(
+        &state.order_book,
+        update.event_time,
+        current_time_ms_u64(),
+        tick_size,
+    );
     state
         .micro_metrics
         .on_depth_epoch_advance(update.event_time, state.depth_epoch, tick_size);
@@ -395,6 +403,8 @@ async fn ws_loop(
                                                 price,
                                                 quantity: qty,
                                                 is_buy: !agg_trade.is_buyer_maker,
+                                                first_id: agg_trade.first_trade_id,
+                                                last_id: agg_trade.last_trade_id,
                                             };
                                             if trade_tx_clone.send(trade).await.is_err() {
                                                 break;
@@ -502,6 +512,9 @@ async fn ws_loop(
         if clock_offset.is_none() {
             state.latency_ms = -1;
         }
+        if let Some(offset) = clock_offset {
+            state.metrics.set_clock_offset(offset);
+        }
         state.tick_size = tick_size;
         state.price_decimals = price_decimals;
         state.depth_epoch = 0;
@@ -537,6 +550,7 @@ async fn ws_loop(
                 apply_depth_update(&mut state, &update);
                 last_final_update_id = update.final_update_id;
                 synced = true;
+                state.metrics.reset();
                 state.micro_metrics.reset_fill_kill();
                 state.sync_micro_epochs();
             }
@@ -577,6 +591,7 @@ async fn ws_loop(
                     apply_depth_update(&mut state, &update);
                     last_final_update_id = update.final_update_id;
                     synced = true;
+                    state.metrics.reset();
                     state.micro_metrics.reset_fill_kill();
                     state.sync_micro_epochs();
                     state.connected = true;
@@ -631,10 +646,12 @@ async fn ws_loop(
                 fill_kill_epoch,
                 cumulative_epoch,
                 micro_metrics,
+                metrics,
                 ..
             } = &mut *state;
             for trade in pending_trades {
                 if synced {
+                    metrics.on_trade(&trade);
                     micro_metrics.on_trade(&trade, depth_epoch, tick_size, order_book);
                 }
                 trade_history.add_trade(trade);
@@ -653,6 +670,7 @@ async fn ws_loop(
                     state.trade_epoch = state.trade_epoch.wrapping_add(1);
                 }
                 state.depth_history.prune(now_ms);
+                state.metrics.tick(now_ms);
                 let depth_epoch = state.depth_epoch;
                 let tick_size = state.tick_size;
                 state

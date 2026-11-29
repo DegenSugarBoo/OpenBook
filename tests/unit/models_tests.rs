@@ -74,6 +74,8 @@ fn rolling_tps_returns_zero_for_empty_history() {
 fn rolling_tps_returns_zero_when_all_trades_are_older_than_window() {
     let mut history = TradeHistory::new(300_000);
     history.trades.push_back(Trade {
+        first_id: 0,
+        last_id: 0,
         timestamp_ms: 89_000,
         received_at_ms: 89_000,
         price: 100.0,
@@ -81,6 +83,8 @@ fn rolling_tps_returns_zero_when_all_trades_are_older_than_window() {
         is_buy: true,
     });
     history.trades.push_back(Trade {
+        first_id: 0,
+        last_id: 0,
         timestamp_ms: 89_500,
         received_at_ms: 89_500,
         price: 100.0,
@@ -95,6 +99,8 @@ fn rolling_tps_returns_zero_when_all_trades_are_older_than_window() {
 fn rolling_tps_counts_only_trades_inside_window() {
     let mut history = TradeHistory::new(300_000);
     history.trades.push_back(Trade {
+        first_id: 0,
+        last_id: 0,
         timestamp_ms: 89_999,
         received_at_ms: 89_999,
         price: 100.0,
@@ -102,6 +108,8 @@ fn rolling_tps_counts_only_trades_inside_window() {
         is_buy: true,
     });
     history.trades.push_back(Trade {
+        first_id: 0,
+        last_id: 0,
         timestamp_ms: 90_000,
         received_at_ms: 90_000,
         price: 101.0,
@@ -109,6 +117,8 @@ fn rolling_tps_counts_only_trades_inside_window() {
         is_buy: false,
     });
     history.trades.push_back(Trade {
+        first_id: 0,
+        last_id: 0,
         timestamp_ms: 95_000,
         received_at_ms: 95_000,
         price: 102.0,
@@ -116,6 +126,8 @@ fn rolling_tps_counts_only_trades_inside_window() {
         is_buy: true,
     });
     history.trades.push_back(Trade {
+        first_id: 0,
+        last_id: 0,
         timestamp_ms: 99_500,
         received_at_ms: 99_500,
         price: 103.0,
@@ -131,6 +143,8 @@ fn rolling_tps_counts_only_trades_inside_window() {
 fn rolling_tps_includes_trade_at_exact_cutoff() {
     let mut history = TradeHistory::new(300_000);
     history.trades.push_back(Trade {
+        first_id: 0,
+        last_id: 0,
         timestamp_ms: 90_000,
         received_at_ms: 90_000,
         price: 100.0,
@@ -147,6 +161,8 @@ fn rolling_tps_handles_dense_burst_with_decimal_result() {
     let mut history = TradeHistory::new(300_000);
     for i in 0..37_u64 {
         history.trades.push_back(Trade {
+            first_id: 0,
+            last_id: 0,
             timestamp_ms: 90_000 + i,
             received_at_ms: 90_000 + i,
             price: 100.0,
@@ -334,6 +350,8 @@ fn reset_from_book_clears_old_state() {
 fn trade_history_prunes_without_new_trades() {
     let mut history = TradeHistory::new(HISTORY_MAX_AGE_MS);
     history.trades.push_back(Trade {
+        first_id: 0,
+        last_id: 0,
         timestamp_ms: 1_000,
         received_at_ms: 1_000,
         price: 100.0,
@@ -341,6 +359,8 @@ fn trade_history_prunes_without_new_trades() {
         is_buy: true,
     });
     history.trades.push_back(Trade {
+        first_id: 0,
+        last_id: 0,
         timestamp_ms: 2_000,
         received_at_ms: 2_000,
         price: 101.0,
@@ -348,6 +368,8 @@ fn trade_history_prunes_without_new_trades() {
         is_buy: false,
     });
     history.trades.push_back(Trade {
+        first_id: 0,
+        last_id: 0,
         timestamp_ms: 310_000,
         received_at_ms: 310_000,
         price: 102.0,
@@ -369,6 +391,8 @@ fn trade_history_prunes_without_new_trades() {
 fn trade_history_uses_received_at_for_retention() {
     let mut history = TradeHistory::new(HISTORY_MAX_AGE_MS);
     history.trades.push_back(Trade {
+        first_id: 0,
+        last_id: 0,
         timestamp_ms: 399_000,  // recent exchange timestamp
         received_at_ms: 90_000, // stale local timestamp
         price: 101.0,
@@ -376,6 +400,8 @@ fn trade_history_uses_received_at_for_retention() {
         is_buy: false,
     });
     history.trades.push_back(Trade {
+        first_id: 0,
+        last_id: 0,
         timestamp_ms: 1_000,     // old exchange timestamp
         received_at_ms: 350_000, // recent local timestamp
         price: 100.0,
