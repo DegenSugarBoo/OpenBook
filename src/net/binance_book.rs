@@ -132,3 +132,7 @@ impl UsdmBook {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/replay_tests.rs"]
+mod tests;
