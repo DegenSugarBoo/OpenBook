@@ -357,6 +357,7 @@ impl HeatmapView {
             self.draw_bubbles(&data_painter, &map, state, now);
             draw_liquidations(&data_painter, &map, state);
         }
+        self.draw_legend(&data_painter, data);
 
         // Live book profile strip.
         painter.rect_filled(strip, 0.0, PANEL);
@@ -569,9 +570,6 @@ impl HeatmapView {
                 "Mark on the price axis where a market order of the Market Impact size would fill",
             );
             ui.toggle_value(&mut self.show_profile, "Book");
-            ui.separator();
-            let (lo, hi) = self.ring.scale();
-            self.legend(ui, lo, hi);
             ui.label("ⓘ").on_hover_text(
                 "Wheel: time zoom · ⌘/⇧+Wheel or wheel on price axis: price zoom\n\
                  Drag: pan · Drag axes: stretch · Double-click: back to live\n\
@@ -581,25 +579,59 @@ impl HeatmapView {
         });
     }
 
-    fn legend(&self, ui: &mut egui::Ui, reference: f32, ceiling: f32) {
-        let (rect, resp) = ui.allocate_exact_size(vec2(110.0, 12.0), Sense::hover());
-        let p = ui.painter();
-        let n = 44;
-        for i in 0..n {
-            let t = i as f32 / (n - 1) as f32;
-            let x0 = rect.left() + rect.width() * i as f32 / n as f32;
-            let x1 = rect.left() + rect.width() * (i + 1) as f32 / n as f32;
-            p.rect_filled(
-                Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom())),
-                0.0,
-                self.ring.ramp_color(t),
-            );
+    /// Compact vertical color scale in the top-left corner of the plot (the
+    /// oldest data, away from the price axis and the live edge). Labels use the
+    /// quantity units of the book: the full-brightness ceiling and the knee of
+    /// the log curve (median level).
+    fn draw_legend(&self, painter: &egui::Painter, data: Rect) {
+        let (reference, ceiling) = self.ring.scale();
+        if ceiling <= 0.0 || data.height() < 120.0 || data.width() < 160.0 {
+            return;
         }
-        resp.on_hover_text(format!(
-            "Color scale (log, per-symbol)\nknee ≈ {} · full brightness ≥ {} (99.5th pct)",
-            compact_qty(reference as f64),
-            compact_qty(ceiling as f64)
-        ));
+        let h = (data.height() * 0.3).clamp(64.0, 140.0);
+        let bar = Rect::from_min_size(data.left_top() + vec2(8.0, 8.0), vec2(8.0, h));
+        let font = FontId::monospace(9.0);
+        let text = Color32::from_rgb(190, 198, 210);
+        let top = format!("{}+", compact_qty(ceiling as f64));
+        let knee = compact_qty(reference as f64);
+        let label_w = 7.0 * top.len().max(knee.len()) as f32;
+        let back = Rect::from_min_max(
+            bar.left_top() - vec2(3.0, 3.0),
+            pos2(bar.right() + 6.0 + label_w, bar.bottom() + 3.0),
+        );
+        painter.rect_filled(back, 3.0, Color32::from_rgba_unmultiplied(9, 12, 16, 170));
+        const STEPS: usize = 24;
+        let mut mesh = egui::Mesh::default();
+        for i in 0..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let y = bar.bottom() - t * h;
+            let c = self.ring.ramp_color(t);
+            mesh.colored_vertex(pos2(bar.left(), y), c);
+            mesh.colored_vertex(pos2(bar.right(), y), c);
+            if i > 0 {
+                let k = (2 * i) as u32;
+                mesh.add_triangle(k - 2, k - 1, k);
+                mesh.add_triangle(k - 1, k + 1, k);
+            }
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        let tx = bar.right() + 4.0;
+        painter.text(
+            pos2(tx, bar.top()),
+            Align2::LEFT_TOP,
+            top,
+            font.clone(),
+            text,
+        );
+        let t_knee = self.ring.intensity(reference);
+        if (0.1..0.85).contains(&t_knee) {
+            let y = bar.bottom() - t_knee * h;
+            painter.line_segment(
+                [pos2(bar.left() - 2.0, y), pos2(bar.right() + 2.0, y)],
+                Stroke::new(1.0_f32, Color32::from_rgb(9, 12, 16)),
+            );
+            painter.text(pos2(tx, y), Align2::LEFT_CENTER, knee, font, text);
+        }
     }
 
     fn draw_bubbles(
