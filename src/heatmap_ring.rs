@@ -37,13 +37,18 @@ const COARSEN_AT: f64 = 2.0;
 const REFINE_AT: f64 = 3.0;
 /// Re-derive the color scale every this many ingested columns (16 × 250 ms = 4 s).
 const RESCAN_EVERY: u32 = 16;
-/// Recolor everything only when the scale moves by more than this fraction.
-const RESCALE_TOLERANCE: f32 = 0.15;
+/// Recolor everything only when the smoothed scale is this far (fraction) from the applied one.
+const RESCALE_TOLERANCE: f32 = 0.06;
+/// Each rescan moves the smoothed scale this fraction of the way (geometric)
+/// toward the visible window's percentiles, so the colours drift, not jump.
+const SCALE_EMA: f32 = 0.4;
 /// Cells at or above this percentile of non-empty cells render at full brightness.
 const CEILING_PERCENTILE: f64 = 0.995;
 /// Sample at most this many cells when estimating percentiles.
 const PERCENTILE_SAMPLES: usize = 40_000;
 const LUT_N: usize = 256;
+/// Depth column spacing (ms), for including the column that is still on screen at the left edge.
+const DEPTH_COLUMN_MS: f64 = crate::models::DEPTH_COLUMN_INTERVAL_MS as f64;
 
 pub const HEATMAP_BG: Color32 = Color32::from_rgb(13, 17, 23);
 
@@ -85,6 +90,12 @@ pub struct HeatRing {
     /// Height of the drawn heatmap in pixels (0 = unknown). Used to keep the
     /// grid from being finer than the screen, which would alias under filtering.
     view_px_h: f32,
+    /// Visible time window (ms); the color scale is derived from what is on screen.
+    view_t: (f64, f64),
+    /// Visible price window.
+    view_p: (f64, f64),
+    /// Smoothed `(reference, ceiling)`; the applied scale follows it in steps.
+    ema: (f32, f32),
 }
 
 impl HeatRing {
@@ -114,6 +125,9 @@ impl HeatRing {
             scratch: vec![(0.0, 0.0); rows],
             regrids: 0,
             view_px_h: 0.0,
+            view_t: (0.0, f64::MAX),
+            view_p: (f64::MIN, f64::MAX),
+            ema: (0.0, 0.0),
         }
     }
 
@@ -122,6 +136,13 @@ impl HeatRing {
     /// the texture is never minified, so thin walls cannot be skipped.
     pub fn set_view_height(&mut self, px: f32) {
         self.view_px_h = if px.is_finite() && px > 0.0 { px } else { 0.0 };
+    }
+
+    /// The time window on screen (ms); the color scale follows it.
+    pub fn set_visible_time(&mut self, t0: f64, t1: f64) {
+        if t1 > t0 {
+            self.view_t = (t0, t1);
+        }
     }
 
     /// Ideal bucket size for a view spanning `span` price units, before snapping.
@@ -208,6 +229,7 @@ impl HeatRing {
         if !(price_min.is_finite() && price_max.is_finite() && price_max > price_min) {
             return;
         }
+        self.view_p = (price_min, price_max);
 
         // Drop columns the history no longer holds (eviction, symbol switch).
         let oldest = slices.first().map_or(u64::MAX, |s| s.timestamp_ms);
@@ -334,17 +356,60 @@ impl HeatRing {
         }
     }
 
-    /// Re-derive the color scale from a percentile sample of non-empty cells.
-    /// Marks a full recolor only when the scale moved noticeably (or `force`).
+    /// Re-derive the color scale from a percentile sample of the non-empty
+    /// cells that are on screen (falls back to the whole grid if none are).
+    /// The result feeds a geometric moving average; the applied scale (and
+    /// with it a full recolor) only changes when the average has drifted
+    /// past [`RESCALE_TOLERANCE`], or on `force`.
     fn rescale(&mut self, force: bool) {
         self.since_rescan = 0;
-        let total = self.meta.len() * self.rows;
-        let stride = (total / PERCENTILE_SAMPLES).max(1);
-        let mut sample: Vec<f32> = Vec::with_capacity(total.min(PERCENTILE_SAMPLES) + 1);
-        for m in &self.meta {
+        let mut sample = self.sample_cells(true);
+        if sample.is_empty() {
+            sample = self.sample_cells(false);
+        }
+        let Some((reference, ceiling)) = percentiles(&mut sample) else {
+            return;
+        };
+        let applied_unset = self.scale_max <= 0.0;
+        if force || applied_unset || self.ema.1 <= 0.0 {
+            self.ema = (reference, ceiling);
+        } else {
+            let step = |old: f32, new: f32| old * (new / old).powf(SCALE_EMA);
+            self.ema = (step(self.ema.0, reference), step(self.ema.1, ceiling));
+        }
+        let moved =
+            |old: f32, new: f32| old <= 0.0 || ((new - old) / old).abs() > RESCALE_TOLERANCE;
+        if force || moved(self.scale_max, self.ema.1) || moved(self.scale_ref, self.ema.0) {
+            self.scale_ref = self.ema.0;
+            self.scale_max = self.ema.1.max(self.ema.0);
+            self.full_dirty = true;
+        }
+    }
+
+    /// Strided absolute quantities of non-empty cells, at most about
+    /// [`PERCENTILE_SAMPLES`]. `visible` restricts to the on-screen window.
+    fn sample_cells(&self, visible: bool) -> Vec<f32> {
+        let (r0, r1) = if visible {
+            let hi = self.row_edge(self.view_p.1).floor().max(0.0) as usize;
+            let lo = (self.row_edge(self.view_p.0).ceil().max(0.0) as usize).min(self.rows);
+            (hi.min(self.rows), lo)
+        } else {
+            (0, self.rows)
+        };
+        if r1 <= r0 {
+            return Vec::new();
+        }
+        let t0 = self.view_t.0 - DEPTH_COLUMN_MS;
+        let t1 = self.view_t.1;
+        let on_screen = |m: &&ColMeta| !visible || (m.ts as f64 >= t0 && m.ts as f64 <= t1);
+        let cols = self.meta.iter().filter(on_screen).count();
+        let stride = (cols * (r1 - r0) / PERCENTILE_SAMPLES).max(1);
+        let mut sample: Vec<f32> =
+            Vec::with_capacity((cols * (r1 - r0)).min(PERCENTILE_SAMPLES) + 1);
+        for m in self.meta.iter().filter(on_screen) {
             let col = &self.cells[m.slot * self.rows..(m.slot + 1) * self.rows];
-            let mut i = (m.slot * 7) % stride;
-            while i < col.len() {
+            let mut i = r0 + (m.slot * 7) % stride;
+            while i < r1 {
                 let c = col[i].abs();
                 if c > 0.0 {
                     sample.push(c);
@@ -352,16 +417,7 @@ impl HeatRing {
                 i += stride;
             }
         }
-        let Some((reference, ceiling)) = percentiles(&mut sample) else {
-            return;
-        };
-        let moved =
-            |old: f32, new: f32| old <= 0.0 || ((new - old) / old).abs() > RESCALE_TOLERANCE;
-        if force || moved(self.scale_max, ceiling) || moved(self.scale_ref, reference) {
-            self.scale_max = ceiling;
-            self.scale_ref = reference;
-            self.full_dirty = true;
-        }
+        sample
     }
 
     /// Contrast control: `gamma < 1` lifts faint liquidity, `> 1` keeps only the big levels bright.

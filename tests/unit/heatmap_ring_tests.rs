@@ -153,3 +153,47 @@ fn bid_and_ask_cells_share_one_ramp() {
     assert_eq!(ring.ramp_color(0.7), ring.ramp_color(0.7));
     assert_eq!(ring.color(3.0, 1.0), ring.color(-3.0, 1.0));
 }
+
+#[test]
+fn color_scale_follows_the_visible_window() {
+    let mut slices = Vec::new();
+    for c in 0..20u64 {
+        slices.push(slice(1_000 + c * 250, 100.0, 100.0));
+    }
+    for c in 20..40u64 {
+        slices.push(slice(1_000 + c * 250, 100.0, 1.0));
+    }
+    let mut all = HeatRing::new(64, 512);
+    all.sync(&slices, 99.0, 101.0, 0.1, 0.0);
+    assert!(all.scale().1 > 50.0, "{:?}", all.scale());
+
+    let mut recent = HeatRing::new(64, 512);
+    recent.set_visible_time(1_000.0 + 25.0 * 250.0, 1_000.0 + 40.0 * 250.0);
+    recent.sync(&slices, 99.0, 101.0, 0.1, 0.0);
+    assert!(recent.scale().1 < 2.0, "{:?}", recent.scale());
+}
+
+#[test]
+fn color_scale_drifts_instead_of_jumping() {
+    let mut ring = HeatRing::new(256, 512);
+    let mut slices: Vec<_> = (0..4u64)
+        .map(|c| slice(1_000 + c * 250, 100.0, 1.0))
+        .collect();
+    ring.sync(&slices, 99.0, 101.0, 0.1, 0.0);
+    let start = ring.scale().1;
+    // A 100x bigger book arrives: the ceiling must not follow in one step.
+    for c in 4..4 + 16u64 {
+        slices.push(slice(1_000 + c * 250, 100.0, 100.0));
+        ring.sync(&slices, 99.0, 101.0, 0.1, 0.0);
+    }
+    let first = ring.scale().1;
+    assert!(
+        first > start && first < 100.0 * start * 0.5,
+        "{start} -> {first}"
+    );
+    for c in 20..20 + 160u64 {
+        slices.push(slice(1_000 + c * 250, 100.0, 100.0));
+        ring.sync(&slices, 99.0, 101.0, 0.1, 0.0);
+    }
+    assert!(ring.scale().1 > 50.0, "{:?}", ring.scale());
+}

@@ -325,6 +325,7 @@ impl HeatmapView {
 
         // Heatmap body.
         self.ring.set_gamma(self.contrast);
+        self.ring.set_visible_time(t0, t1);
         self.ring
             .set_view_height(data.height() * ui.ctx().pixels_per_point());
         self.ring.sync(
