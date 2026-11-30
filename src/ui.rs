@@ -22,6 +22,7 @@ mod heatmap_view;
 mod ladder_view;
 mod stats_bar;
 mod tape_view;
+mod venue_badge;
 
 const BID_COLOR: egui::Color32 = egui::Color32::from_rgb(0, 200, 80);
 const BID_BRIGHT: egui::Color32 = egui::Color32::from_rgb(50, 255, 100);
@@ -177,6 +178,11 @@ pub struct OrderBookApp {
     pane_rendered: HashMap<PaneKind, MarketId>,
     picker_state: Arc<Mutex<PickerSharedState>>,
     ticker_shutdown: Arc<AtomicBool>,
+    /// Venue the symbol picker lists and connects on.
+    picker_venue: Venue,
+    /// Catalog per venue, started the first time the venue is picked.
+    picker_feeds: HashMap<Venue, Arc<Mutex<PickerSharedState>>>,
+    picker_shutdowns: Vec<crate::net::ShutdownHandle>,
     symbol_input: String,
     picker_open: bool,
     picker_query: String,
@@ -244,7 +250,7 @@ impl PaneRenderer for AppPaneRenderer<'_> {
 
     fn tab_title(&mut self, pane: PaneKind) -> egui::WidgetText {
         match self.app.pane_markets.get(&pane) {
-            Some(id) => format!("{} · {}", pane.title(), id.symbol).into(),
+            Some(id) => format!("{} · {id}", pane.title()).into(),
             None => pane.title().into(),
         }
     }
@@ -365,8 +371,14 @@ impl OrderBookApp {
         active_profile_idx: usize,
         persist_layout_store_on_next_frame: bool,
     ) -> Self {
-        let symbol_input = markets.primary().symbol.to_lowercase();
+        let symbol_input = markets.primary().symbol.clone();
+        let picker_venue = markets.primary().venue;
+        let mut picker_feeds = HashMap::new();
+        picker_feeds.insert(Venue::BinanceUsdm, Arc::clone(&picker_state));
         Self {
+            picker_venue,
+            picker_feeds,
+            picker_shutdowns: Vec::new(),
             markets,
             pane_markets: HashMap::new(),
             pane_rendered: HashMap::new(),
@@ -409,16 +421,23 @@ impl OrderBookApp {
 
     fn reconnect(&mut self) {
         if !self.picker_query.trim().is_empty() {
-            self.symbol_input = self.picker_query.trim().to_lowercase();
+            self.symbol_input = self.picker_query.trim().to_string();
         }
 
-        let symbol = self.symbol_input.trim().to_lowercase();
-        let symbol = if symbol.is_empty() {
-            "btcusdt".to_string()
+        let typed = self.symbol_input.trim();
+        let typed = if typed.is_empty() {
+            self.picker_venue.default_symbol()
         } else {
-            symbol
+            typed
         };
-        let id = MarketId::new(Venue::BinanceUsdm, &symbol);
+        // Use the catalog's spelling (Hyperliquid names are case-sensitive).
+        let symbol = crate::net::lock(&self.picker_state)
+            .catalog
+            .iter()
+            .find(|e| e.symbol.eq_ignore_ascii_case(typed))
+            .map(|e| e.symbol.clone())
+            .unwrap_or_else(|| typed.to_string());
+        let id = MarketId::new(self.picker_venue, &symbol);
         if &id == self.markets.primary() {
             // Same market: start over from a fresh feed.
             self.markets.restart(&id);
@@ -521,19 +540,21 @@ impl OrderBookApp {
 
         let mut rows: Vec<PickerRow> = Vec::with_capacity(state.catalog.len());
         for entry in &state.catalog {
+            let sym = entry.symbol.to_uppercase();
+            let base = entry.base_asset.to_uppercase();
             let score = if query.is_empty() {
                 0
-            } else if entry.symbol.starts_with(&query) {
+            } else if sym.starts_with(&query) {
                 100
-            } else if entry.base_asset.starts_with(&query) {
+            } else if base.starts_with(&query) {
                 90
-            } else if entry.symbol.contains(&query) {
+            } else if sym.contains(&query) {
                 70
-            } else if entry.base_asset.contains(&query) {
+            } else if base.contains(&query) {
                 60
             } else {
                 let mut qi = query.chars().peekable();
-                for ch in entry.symbol.chars() {
+                for ch in sym.chars() {
                     if qi.peek() == Some(&ch) {
                         qi.next();
                     }
@@ -591,8 +612,33 @@ impl OrderBookApp {
         }
     }
 
+    /// Points the picker at `venue`, starting its catalog feed if needed.
+    fn set_picker_venue(&mut self, venue: Venue) {
+        if venue == self.picker_venue {
+            return;
+        }
+        self.picker_venue = venue;
+        let state = self.picker_feeds.entry(venue).or_insert_with(|| {
+            let state = Arc::new(Mutex::new(PickerSharedState::new()));
+            let (handle, shutdown) = crate::net::ShutdownHandle::new();
+            crate::net::spawn_catalog_task(
+                venue,
+                Arc::clone(&state),
+                shutdown,
+                self.on_data.clone(),
+            );
+            self.picker_shutdowns.push(handle);
+            state
+        });
+        self.picker_state = Arc::clone(state);
+        self.picker_query.clear();
+        self.picker_selected_idx = 0;
+        self.picker_last_epoch = u64::MAX;
+        self.recompute_picker_list();
+    }
+
     fn select_symbol_for_reconnect(&mut self, symbol: &str) {
-        self.picker_query = symbol.to_lowercase();
+        self.picker_query = symbol.to_string();
         self.symbol_input = self.picker_query.clone();
         self.picker_open = false;
     }
@@ -688,6 +734,9 @@ impl eframe::App for OrderBookApp {
         self.markets.close_all();
         self.ticker_shutdown
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        for h in &self.picker_shutdowns {
+            h.trigger();
+        }
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -745,12 +794,34 @@ impl eframe::App for OrderBookApp {
 
                 ui.separator();
 
-                ui.label("Symbol:");
+                let mut venue_pick = None;
+                egui::ComboBox::from_id_salt("picker_venue")
+                    .selected_text(self.picker_venue.label())
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for v in Venue::ALL {
+                            ui.horizontal(|ui| {
+                                venue_badge::venue_badge(ui, v, 16.0);
+                                if ui
+                                    .selectable_label(v == self.picker_venue, v.label())
+                                    .clicked()
+                                {
+                                    venue_pick = Some(v);
+                                }
+                            });
+                        }
+                    });
+                if let Some(v) = venue_pick {
+                    self.set_picker_venue(v);
+                    self.picker_open = true;
+                    picker_force_recompute = true;
+                }
+                venue_badge::venue_badge(ui, self.picker_venue, 18.0);
                 let sym_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.picker_query)
                         .desired_width(120.0)
                         .font(egui::TextStyle::Monospace)
-                        .hint_text("Search symbols..."),
+                        .hint_text(self.picker_venue.example_symbol()),
                 );
                 picker_input_rect = Some(sym_resp.rect);
                 symbol_has_focus = sym_resp.has_focus();
@@ -1255,6 +1326,7 @@ impl eframe::App for OrderBookApp {
                             });
 
                             let mut clicked_symbol: Option<String> = None;
+                            let picker_venue = self.picker_venue;
                             egui::ScrollArea::vertical()
                                 .max_height(400.0)
                                 .show(ui, |ui| {
@@ -1289,8 +1361,13 @@ impl eframe::App for OrderBookApp {
                                             .inner_margin(egui::Margin::symmetric(4, 2))
                                             .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
+                                                    venue_badge::venue_badge(
+                                                        ui,
+                                                        picker_venue,
+                                                        14.0,
+                                                    );
                                                     ui.add_sized(
-                                                        [170.0, 18.0],
+                                                        [150.0, 18.0],
                                                         egui::Label::new(
                                                             egui::RichText::new(format!(
                                                                 "{} ({})",

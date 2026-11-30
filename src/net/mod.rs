@@ -1,7 +1,10 @@
 //! Network layer: Binance USD-M futures market data.
 //!
 //! * `binance`    URLs, wire decoding (typed, single pass) and instruments
-//! * `binance_book` USD-M book rules over decoded frames, no I/O
+//! * `binance_book` Binance book rules over decoded frames, no I/O
+//! * `bybit`      Bybit v5 decoding, instruments and book rules, no I/O
+//! * `hyperliquid` Hyperliquid decoding, instruments and book rules, no I/O
+//! * `push_session` socket task for single-socket venues (Bybit, Hyperliquid)
 //! * `depth_sync` pure snapshot/diff state machine
 //! * `http`       shared `reqwest::Client` and REST calls
 //! * `session`    per-symbol task: connect, sync, run, reconnect with backoff
@@ -11,8 +14,12 @@
 
 pub mod binance;
 pub mod binance_book;
+pub mod bybit;
+pub mod catalogs;
 pub mod depth_sync;
 pub mod http;
+pub mod hyperliquid;
+pub mod push_session;
 pub mod session;
 pub mod tickers;
 
@@ -20,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::market::MarketId;
 use crate::models::{PickerSharedState, SharedState};
 
 /// Callback invoked (throttled) when new data was applied, so the UI can
@@ -186,17 +194,50 @@ pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Spawn the market-data session for `symbol` on the shared runtime. It runs
+/// Spawn the market-data session for `id` on the shared runtime. It runs
 /// (reconnecting forever) until `shutdown` fires. `on_data` is invoked,
 /// throttled, whenever depth or trade data was applied.
-pub fn spawn_ws_task(
-    symbol: String,
+pub fn spawn_market_task(
+    id: &MarketId,
     shared: Arc<Mutex<SharedState>>,
     shutdown: impl Into<Shutdown>,
     on_data: Option<OnData>,
 ) {
     let shutdown = shutdown.into();
-    runtime().spawn(session::run_session(symbol, shared, shutdown, on_data));
+    let symbol = id.symbol.to_lowercase();
+    if let Some(product) = binance::Product::of(id.venue) {
+        runtime().spawn(session::run_session(
+            product, symbol, shared, shutdown, on_data,
+        ));
+    } else {
+        runtime().spawn(push_session::run_session(
+            id.venue,
+            id.symbol.clone(),
+            shared,
+            shutdown,
+            on_data,
+        ));
+    }
+}
+
+/// Spawn the symbol-picker catalog for `venue` on the shared runtime.
+pub fn spawn_catalog_task(
+    venue: crate::market::Venue,
+    picker_state: Arc<Mutex<PickerSharedState>>,
+    shutdown: impl Into<Shutdown>,
+    on_data: Option<OnData>,
+) {
+    let shutdown = shutdown.into();
+    if venue == crate::market::Venue::BinanceUsdm {
+        runtime().spawn(tickers::run_ticker_session(picker_state, shutdown, on_data));
+    } else {
+        runtime().spawn(catalogs::run_catalog(
+            venue,
+            picker_state,
+            shutdown,
+            on_data,
+        ));
+    }
 }
 
 /// Spawn the symbol-picker ticker feed on the shared runtime.

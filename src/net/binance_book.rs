@@ -1,10 +1,10 @@
-//! Binance USD-M book rules with no I/O: buffer diffs until a snapshot, bridge
+//! Binance book rules (USD-M, COIN-M, spot) with no I/O: buffer diffs until a snapshot, bridge
 //! it, apply diffs in sequence and flag gaps. Decoded frames go in; normalized
 //! [`FeedEvent`]s come out. The session owns the sockets and timers, and replay
 //! tests drive this directly from recorded traffic.
 
 use super::binance::MarketEvent;
-use super::depth_sync::{DepthSync, SyncAction, SyncPhase};
+use super::depth_sync::{DepthSync, SeqRule, SyncAction, SyncPhase};
 use crate::market::{FeedEvent, Instrument, Level};
 use crate::models::{ConnState, RestDepthResponse, WsDepthUpdate};
 
@@ -22,18 +22,18 @@ pub enum Step {
     Gap,
 }
 
-pub struct UsdmBook {
+pub struct BinanceBook {
     instrument: Instrument,
     sync: DepthSync,
     /// Raw diffs received while no snapshot is applied.
     buffer: Vec<WsDepthUpdate>,
 }
 
-impl UsdmBook {
-    pub fn new(instrument: Instrument) -> Self {
+impl BinanceBook {
+    pub fn new(instrument: Instrument, rule: SeqRule) -> Self {
         Self {
             instrument,
-            sync: DepthSync::new(),
+            sync: DepthSync::with_rule(rule),
             buffer: Vec::new(),
         }
     }

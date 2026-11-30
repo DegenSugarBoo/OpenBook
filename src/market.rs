@@ -14,21 +14,73 @@ use crate::net::http::now_ms;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Venue {
     BinanceUsdm,
+    BinanceCoinm,
+    BinanceSpot,
+    BybitLinear,
+    BybitInverse,
+    BybitSpot,
+    /// Hyperliquid perps, including builder-deployed dexes (`xyz:TSLA`).
+    Hyperliquid,
 }
 
 impl Venue {
-    pub const ALL: [Venue; 1] = [Venue::BinanceUsdm];
+    pub const ALL: [Venue; 7] = [
+        Venue::BinanceUsdm,
+        Venue::BinanceCoinm,
+        Venue::BinanceSpot,
+        Venue::BybitLinear,
+        Venue::BybitInverse,
+        Venue::BybitSpot,
+        Venue::Hyperliquid,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Venue::BinanceUsdm => "Binance USDⓈ-M",
+            Venue::BinanceCoinm => "Binance COIN-M",
+            Venue::BinanceSpot => "Binance Spot",
+            Venue::BybitLinear => "Bybit USDT perp",
+            Venue::BybitInverse => "Bybit inverse",
+            Venue::BybitSpot => "Bybit Spot",
+            Venue::Hyperliquid => "Hyperliquid",
         }
     }
 
     pub fn short(self) -> &'static str {
         match self {
             Venue::BinanceUsdm => "BN-F",
+            Venue::BinanceCoinm => "BN-C",
+            Venue::BinanceSpot => "BN-S",
+            Venue::BybitLinear => "BY-F",
+            Venue::BybitInverse => "BY-I",
+            Venue::BybitSpot => "BY-S",
+            Venue::Hyperliquid => "HL",
         }
+    }
+
+    /// The market opened when none is given.
+    pub fn default_symbol(self) -> &'static str {
+        match self {
+            Venue::BinanceCoinm => "BTCUSD_PERP",
+            Venue::BybitInverse => "BTCUSD",
+            Venue::Hyperliquid => "BTC",
+            _ => "BTCUSDT",
+        }
+    }
+
+    /// An example symbol, shown as a hint.
+    pub fn example_symbol(self) -> &'static str {
+        match self {
+            Venue::BinanceCoinm => "BTCUSD_PERP",
+            Venue::BybitInverse => "BTCUSD",
+            Venue::Hyperliquid => "BTC or xyz:TSLA",
+            _ => "BTCUSDT",
+        }
+    }
+
+    /// Spot markets have no liquidations, funding or open interest.
+    pub fn is_spot(self) -> bool {
+        matches!(self, Venue::BinanceSpot | Venue::BybitSpot)
     }
 }
 
@@ -40,7 +92,6 @@ impl fmt::Display for Venue {
 
 /// How a venue's quantity field maps to base-asset units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Spot and inverse arrive with their adapters.
 pub enum InstrumentKind {
     /// Size is base units.
     Spot,
@@ -59,10 +110,16 @@ pub struct MarketId {
 }
 
 impl MarketId {
+    /// Normalizes the symbol the way the venue spells it: upper case, except
+    /// Hyperliquid, whose coin names are case-sensitive (`kPEPE`, `xyz:TSLA`).
     pub fn new(venue: Venue, symbol: &str) -> Self {
+        let symbol = symbol.trim();
         Self {
             venue,
-            symbol: symbol.trim().to_uppercase(),
+            symbol: match venue {
+                Venue::Hyperliquid => symbol.to_string(),
+                _ => symbol.to_uppercase(),
+            },
         }
     }
 }

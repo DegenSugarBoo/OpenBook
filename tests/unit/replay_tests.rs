@@ -9,6 +9,7 @@ use super::*;
 use crate::market::{FeedEvent, MarketId, Venue};
 use crate::models::SharedState;
 use crate::net::binance::{self, decode_market_frame};
+use crate::net::depth_sync::SeqRule;
 use serde::{Deserialize, Serialize};
 
 const FIXTURE: &str = concat!(
@@ -61,7 +62,7 @@ fn top(levels: impl Iterator<Item = (f64, f64)>, n: usize) -> Vec<(i64, i64)> {
 }
 
 struct Replay {
-    book: UsdmBook,
+    book: BinanceBook,
     st: SharedState,
     out: Vec<FeedEvent>,
     steps: Vec<Step>,
@@ -72,7 +73,7 @@ impl Replay {
         let mut st = SharedState::new();
         st.apply(FeedEvent::Instrument(instrument()));
         Self {
-            book: UsdmBook::new(instrument()),
+            book: BinanceBook::new(instrument(), SeqRule::PrevId),
             st,
             out: Vec::new(),
             steps: Vec::new(),
@@ -176,7 +177,7 @@ fn replayed_book_matches_later_snapshot() {
                     let keep = |v: Vec<(i64, i64)>| -> Vec<(i64, i64)> {
                         v.into_iter().filter(|(p, _)| !skip.contains(p)).collect()
                     };
-                    let mut want = UsdmBook::new(instrument());
+                    let mut want = BinanceBook::new(instrument(), SeqRule::PrevId);
                     let mut ev = Vec::new();
                     want.on_snapshot(&end, &mut ev);
                     let mut want_st = SharedState::new();
@@ -269,10 +270,10 @@ fn record_binance_usdm() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let frames = rt.block_on(async {
-        let (mut d, _) = connect_async(binance::depth_ws_url(RECORD_SYMBOL))
+        let (mut d, _) = connect_async(binance::Product::Usdm.depth_ws_url(RECORD_SYMBOL))
             .await
             .unwrap();
-        let (mut m, _) = connect_async(binance::market_ws_url(RECORD_SYMBOL))
+        let (mut m, _) = connect_async(binance::Product::Usdm.market_ws_url(RECORD_SYMBOL))
             .await
             .unwrap();
         let upper = RECORD_SYMBOL.to_uppercase();
@@ -281,7 +282,7 @@ fn record_binance_usdm() {
         let mut snap = None;
         let mut snap_end = None;
         let fetch = |u: String| async move {
-            let url = binance::depth_snapshot_url(&u);
+            let url = binance::Product::Usdm.depth_snapshot_url(&u);
             crate::net::http::client()
                 .get(url)
                 .send()

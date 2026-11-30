@@ -180,3 +180,33 @@ fn works_through_ws_depth_update() {
     assert_eq!(s.on_event(&upd(13, 14, 12)), SyncAction::Apply);
     assert_eq!(s.on_event(&upd(20, 21, 19)), SyncAction::Gap);
 }
+
+fn ids(first: u64, last: u64) -> DepthIds {
+    DepthIds {
+        first,
+        last,
+        prev: 0,
+    }
+}
+
+#[test]
+fn spot_rule_bridges_and_chains_contiguously() {
+    let mut s = DepthSync::with_rule(SeqRule::Contiguous);
+    s.on_snapshot(100);
+    assert_eq!(s.on_ids(ids(95, 100)), SyncAction::Skip, "u <= id is stale");
+    assert_eq!(
+        s.on_ids(ids(101, 105)),
+        SyncAction::Apply,
+        "U == id + 1 bridges"
+    );
+    assert_eq!(s.on_ids(ids(106, 110)), SyncAction::Apply);
+    assert_eq!(s.on_ids(ids(108, 110)), SyncAction::Skip);
+    assert_eq!(s.on_ids(ids(112, 115)), SyncAction::Gap);
+}
+
+#[test]
+fn spot_rule_rejects_too_new_first_event() {
+    let mut s = DepthSync::with_rule(SeqRule::Contiguous);
+    s.on_snapshot(100);
+    assert_eq!(s.on_ids(ids(102, 105)), SyncAction::Gap);
+}

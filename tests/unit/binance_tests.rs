@@ -162,16 +162,44 @@ fn open_interest_json() {
 #[test]
 fn urls_use_the_split_endpoints() {
     assert_eq!(
-        depth_ws_url("btcusdt"),
+        Product::Usdm.depth_ws_url("btcusdt"),
         "wss://fstream.binance.com/public/stream?streams=btcusdt@depth@100ms"
     );
-    let m = market_ws_url("btcusdt");
+    let m = Product::Usdm.market_ws_url("btcusdt");
     assert!(m.starts_with("wss://fstream.binance.com/market/stream?streams="));
     assert!(m.contains("btcusdt@aggTrade"));
     assert!(m.contains("btcusdt@forceOrder"));
     assert!(m.contains("btcusdt@markPrice@1s"));
     assert!(!m.contains("@depth"));
     assert!(ticker_ws_url().starts_with("wss://fstream.binance.com/market/stream"));
+}
+
+#[test]
+fn product_urls() {
+    assert_eq!(
+        Product::Coinm.depth_snapshot_url("BTCUSD_PERP"),
+        "https://dapi.binance.com/dapi/v1/depth?symbol=BTCUSD_PERP&limit=1000"
+    );
+    assert!(Product::Spot
+        .market_ws_url("btcusdt")
+        .ends_with("streams=btcusdt@aggTrade"));
+    assert!(!Product::Spot.has_open_interest());
+    assert_eq!(Product::Spot.seq_rule(), SeqRule::Contiguous);
+    assert_eq!(
+        Product::Spot.exchange_info_url("BTCUSDT"),
+        "https://api.binance.com/api/v3/exchangeInfo?symbol=BTCUSDT"
+    );
+}
+
+#[test]
+fn coinm_instrument_is_inverse_with_contract_size() {
+    let raw = r#"{"symbols":[{"symbol":"BTCUSD_PERP","baseAsset":"BTC","quoteAsset":"USD","contractSize":100,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"1"}]}]}"#;
+    let info: crate::models::ExchangeInfoResponse = serde_json::from_str(raw).unwrap();
+    let i = instrument(Product::Coinm, &info, "BTCUSD_PERP").unwrap();
+    assert_eq!(i.kind, InstrumentKind::InversePerp);
+    assert_eq!(i.contract_size, 100.0);
+    // 600 contracts of $100 at $60k = 1 BTC.
+    assert!((i.base_qty(60_000.0, 600.0) - 1.0).abs() < 1e-12);
 }
 
 #[test]
@@ -199,13 +227,13 @@ fn invalid_tick_size_is_rejected() {
 fn tick_size_from_exchange_info() {
     let raw = r#"{"symbols":[{"symbol":"BTCUSDT","filters":[{"filterType":"LOT_SIZE","stepSize":"0.001"},{"filterType":"PRICE_FILTER","tickSize":"0.10"}]},{"symbol":"ETHUSDT","filters":[]}]}"#;
     let info: crate::models::ExchangeInfoResponse = serde_json::from_str(raw).unwrap();
-    let btc = usdm_instrument(&info, "BTCUSDT").unwrap();
+    let btc = instrument(Product::Usdm, &info, "BTCUSDT").unwrap();
     assert_eq!((btc.tick_size, btc.price_decimals), (0.1, 1));
     assert_eq!(btc.lot_size, 0.001);
     assert_eq!(btc.quote, "USDT");
     assert_eq!(btc.id.to_string(), "BN-F BTCUSDT");
     // Listed but no PRICE_FILTER: defaults.
-    let eth = usdm_instrument(&info, "ETHUSDT").unwrap();
+    let eth = instrument(Product::Usdm, &info, "ETHUSDT").unwrap();
     assert_eq!(eth.tick_size, DEFAULT_TICK_SIZE);
-    assert!(usdm_instrument(&info, "XRPUSDT").is_none());
+    assert!(instrument(Product::Usdm, &info, "XRPUSDT").is_none());
 }

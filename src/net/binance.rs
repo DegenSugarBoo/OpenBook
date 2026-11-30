@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use super::depth_sync::SeqRule;
 use crate::market::{Instrument, InstrumentKind, MarketId, Venue};
 use crate::models::{MarkInfo, Trade, WsDepthUpdate};
 
@@ -24,34 +25,99 @@ pub const MAX_PRICE_DECIMALS: usize = 8;
 pub const DEFAULT_TICK_SIZE: f64 = 0.1;
 pub const DEFAULT_PRICE_DECIMALS: usize = 1;
 
-/// `symbol` must be lowercase.
-pub fn depth_ws_url(symbol: &str) -> String {
-    format!("{WS_PUBLIC}?streams={symbol}@depth@100ms")
+/// A Binance product line. All three share the wire format; URLs, sequencing
+/// and size units differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Product {
+    Usdm,
+    Coinm,
+    Spot,
 }
 
-/// `symbol` must be lowercase.
-pub fn market_ws_url(symbol: &str) -> String {
-    format!("{WS_MARKET}?streams={symbol}@aggTrade/{symbol}@forceOrder/{symbol}@markPrice@1s")
+impl Product {
+    pub fn of(venue: Venue) -> Option<Self> {
+        match venue {
+            Venue::BinanceUsdm => Some(Self::Usdm),
+            Venue::BinanceCoinm => Some(Self::Coinm),
+            Venue::BinanceSpot => Some(Self::Spot),
+            _ => None,
+        }
+    }
+
+    pub fn venue(self) -> Venue {
+        match self {
+            Self::Usdm => Venue::BinanceUsdm,
+            Self::Coinm => Venue::BinanceCoinm,
+            Self::Spot => Venue::BinanceSpot,
+        }
+    }
+
+    fn rest(self) -> &'static str {
+        match self {
+            Self::Usdm => "https://fapi.binance.com/fapi/v1",
+            Self::Coinm => "https://dapi.binance.com/dapi/v1",
+            Self::Spot => "https://api.binance.com/api/v3",
+        }
+    }
+
+    pub fn seq_rule(self) -> SeqRule {
+        match self {
+            Self::Spot => SeqRule::Contiguous,
+            _ => SeqRule::PrevId,
+        }
+    }
+
+    pub fn has_open_interest(self) -> bool {
+        self != Self::Spot
+    }
+
+    /// `symbol` must be lowercase.
+    pub fn depth_ws_url(self, symbol: &str) -> String {
+        match self {
+            Self::Usdm => format!("{WS_PUBLIC}?streams={symbol}@depth@100ms"),
+            Self::Coinm => {
+                format!("wss://dstream.binance.com/stream?streams={symbol}@depth@100ms")
+            }
+            Self::Spot => {
+                format!("wss://stream.binance.com:9443/stream?streams={symbol}@depth@100ms")
+            }
+        }
+    }
+
+    /// `symbol` must be lowercase.
+    pub fn market_ws_url(self, symbol: &str) -> String {
+        let futures = format!("{symbol}@aggTrade/{symbol}@forceOrder/{symbol}@markPrice@1s");
+        match self {
+            Self::Usdm => format!("{WS_MARKET}?streams={futures}"),
+            Self::Coinm => format!("wss://dstream.binance.com/market/stream?streams={futures}"),
+            Self::Spot => format!("wss://stream.binance.com:9443/stream?streams={symbol}@aggTrade"),
+        }
+    }
+
+    pub fn depth_snapshot_url(self, symbol_upper: &str) -> String {
+        format!("{}/depth?symbol={symbol_upper}&limit=1000", self.rest())
+    }
+
+    pub fn open_interest_url(self, symbol_upper: &str) -> String {
+        format!("{}/openInterest?symbol={symbol_upper}", self.rest())
+    }
+
+    pub fn time_url(self) -> String {
+        format!("{}/time", self.rest())
+    }
+
+    /// Futures: the full catalog (cached per process). Spot: one symbol, since
+    /// the full spot catalog is several megabytes.
+    pub fn exchange_info_url(self, symbol_upper: &str) -> String {
+        match self {
+            Self::Spot => format!("{}/exchangeInfo?symbol={symbol_upper}", self.rest()),
+            _ => format!("{}/exchangeInfo", self.rest()),
+        }
+    }
 }
 
 pub fn ticker_ws_url() -> String {
     format!("{WS_MARKET}?streams=!miniTicker@arr")
-}
-
-pub fn depth_snapshot_url(symbol_upper: &str) -> String {
-    format!("{REST_BASE}/fapi/v1/depth?symbol={symbol_upper}&limit=1000")
-}
-
-pub fn open_interest_url(symbol_upper: &str) -> String {
-    format!("{REST_BASE}/fapi/v1/openInterest?symbol={symbol_upper}")
-}
-
-pub fn time_url() -> String {
-    format!("{REST_BASE}/fapi/v1/time")
-}
-
-pub fn exchange_info_url() -> String {
-    format!("{REST_BASE}/fapi/v1/exchangeInfo")
 }
 
 pub fn ticker_24hr_url() -> String {
@@ -325,9 +391,10 @@ fn filter_str<'a>(
     })
 }
 
-/// The USD-M instrument for `symbol_upper`, if listed. Sizes are base units
-/// (one contract is one unit of the base asset).
-pub fn usdm_instrument(
+/// The instrument for `symbol_upper`, if listed. USD-M contracts are one unit
+/// of the base asset; COIN-M contracts are `contractSize` USD (inverse).
+pub fn instrument(
+    product: Product,
     info: &crate::models::ExchangeInfoResponse,
     symbol_upper: &str,
 ) -> Option<Instrument> {
@@ -340,18 +407,26 @@ pub fn usdm_instrument(
         .filter(|v| *v > 0.0)
         .unwrap_or(0.0);
     Some(Instrument {
-        id: MarketId::new(Venue::BinanceUsdm, symbol_upper),
+        id: MarketId::new(product.venue(), symbol_upper),
         base: sym.base_asset.clone(),
         quote: if sym.quote_asset.is_empty() {
             "USDT".to_string()
         } else {
             sym.quote_asset.clone()
         },
-        kind: InstrumentKind::LinearPerp,
+        kind: match product {
+            Product::Usdm => InstrumentKind::LinearPerp,
+            Product::Coinm => InstrumentKind::InversePerp,
+            Product::Spot => InstrumentKind::Spot,
+        },
         tick_size,
         price_decimals,
         lot_size,
-        contract_size: 1.0,
+        contract_size: match product {
+            Product::Coinm if sym.contract_size > 0.0 => sym.contract_size,
+            Product::Coinm => 100.0,
+            _ => 1.0,
+        },
     })
 }
 

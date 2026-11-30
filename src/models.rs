@@ -41,17 +41,21 @@ pub struct ExchangeSymbolInfo {
     pub contract_type: String,
     #[serde(rename = "status", default)]
     pub status: String,
+    /// COIN-M: quote units (USD) per contract.
+    #[serde(rename = "contractSize", default)]
+    pub contract_size: f64,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct WsDepthUpdate {
-    #[serde(rename = "E")]
+    #[serde(rename = "E", default)]
     pub event_time: u64,
     #[serde(rename = "U")]
     pub first_update_id: u64,
     #[serde(rename = "u")]
     pub final_update_id: u64,
-    #[serde(rename = "pu")]
+    /// Futures only; 0 on spot.
+    #[serde(rename = "pu", default)]
     pub prev_final_update_id: u64,
     #[serde(rename = "b")]
     pub bids: Vec<[String; 2]>,

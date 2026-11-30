@@ -97,7 +97,7 @@ pub async fn run_ticker_session(
         }
         let result = tokio::select! {
             _ = shutdown.wait() => return,
-            r = super::http::exchange_info() => r,
+            r = super::http::exchange_info(super::binance::Product::Usdm, "") => r,
         };
         match result {
             Ok(info) => {

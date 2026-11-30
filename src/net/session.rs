@@ -1,4 +1,4 @@
-//! Binance USD-M market-data session: sockets, timers and reconnects.
+//! Binance market-data session (USD-M, COIN-M, spot): sockets, timers, reconnects.
 //!
 //! One tokio task owns both sockets (depth on `/public`, everything else on
 //! `/market`) and drives them with a single `select!` together with the
@@ -6,7 +6,7 @@
 //! slow timers (open interest, clock sync, housekeeping). A failed connection
 //! is retried forever with exponential backoff plus jitter.
 //!
-//! Book rules live in [`UsdmBook`]; everything reaches the shared state as
+//! Book rules live in [`BinanceBook`]; everything reaches the shared state as
 //! normalized [`FeedEvent`]s through [`SharedState::apply`].
 
 use std::collections::VecDeque;
@@ -19,8 +19,8 @@ use tokio::task::JoinSet;
 use tokio::time::{interval_at, sleep, sleep_until, Instant, MissedTickBehavior};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-use super::binance::{self, MarketEvent};
-use super::binance_book::{Step, UsdmBook};
+use super::binance::{self, MarketEvent, Product};
+use super::binance_book::{BinanceBook, Step};
 use super::http::{self, now_ms};
 use super::{backoff_ms, jitter, lock, OnData, Shutdown, Wake};
 use crate::market::{FeedEvent, Instrument};
@@ -75,6 +75,7 @@ enum ConnEnd {
 
 /// Runs until shutdown. Never returns on network errors.
 pub async fn run_session(
+    product: Product,
     symbol: String,
     shared: Arc<Mutex<SharedState>>,
     shutdown: Shutdown,
@@ -101,8 +102,8 @@ pub async fn run_session(
         if aux.instrument.is_none() {
             tokio::select! {
                 _ = shutdown.wait() => break,
-                r = http::exchange_info() => match r {
-                    Ok(info) => match binance::usdm_instrument(&info, &upper) {
+                r = http::exchange_info(product, &upper) => match r {
+                    Ok(info) => match binance::instrument(product, &info, &upper) {
                         Some(inst) => {
                             lock(&shared).apply(FeedEvent::Instrument(inst.clone()));
                             aux.instrument = Some(inst);
@@ -121,7 +122,7 @@ pub async fn run_session(
             continue;
         };
         let outcome = run_connection(
-            &symbol, &upper, instrument, &shared, &shutdown, &mut wake, &mut aux,
+            product, &symbol, &upper, instrument, &shared, &shutdown, &mut wake, &mut aux,
         )
         .await;
         match outcome {
@@ -165,7 +166,9 @@ fn due_in(last: Option<Instant>, period: Duration) -> Duration {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_connection(
+    product: Product,
     symbol: &str,
     upper: &str,
     instrument: Instrument,
@@ -184,7 +187,7 @@ async fn run_connection(
     if due_in(aux.last_time, TIME_PERIOD).is_zero() {
         tokio::select! {
             _ = shutdown.wait() => return ConnEnd::Shutdown,
-            r = http::fetch_time_sample() => match r {
+            r = http::fetch_time_sample(product) => match r {
                 Ok(sample) => {
                     aux.last_time = Some(Instant::now());
                     lock(shared).apply(clock_event(sample));
@@ -194,8 +197,8 @@ async fn run_connection(
         }
     }
 
-    let depth_url = binance::depth_ws_url(symbol);
-    let market_url = binance::market_ws_url(symbol);
+    let depth_url = product.depth_ws_url(symbol);
+    let market_url = product.market_ws_url(symbol);
     let connect = async {
         tokio::time::timeout(CONNECT_TIMEOUT, async {
             tokio::try_join!(connect_async(&depth_url), connect_async(&market_url))
@@ -218,11 +221,12 @@ async fn run_connection(
     );
 
     let mut c = Conn {
+        product,
         upper,
         shared,
         wake,
         aux,
-        book: UsdmBook::new(instrument),
+        book: BinanceBook::new(instrument, product.seq_rule()),
         out: Vec::new(),
         resyncs: VecDeque::new(),
         snap_failures: 0,
@@ -340,11 +344,12 @@ async fn run_connection(
 
 /// State of the live connection.
 struct Conn<'a> {
+    product: Product,
     upper: &'a str,
     shared: &'a Arc<Mutex<SharedState>>,
     wake: &'a mut Wake,
     aux: &'a mut Aux,
-    book: UsdmBook,
+    book: BinanceBook,
     /// Events produced by `book`, applied under one lock by `commit`.
     out: Vec<FeedEvent>,
     resyncs: VecDeque<Instant>,
@@ -385,11 +390,12 @@ impl Conn<'_> {
         let (tx, rx) = oneshot::channel();
         self.pending_snapshot = Some(rx);
         let upper = self.upper.to_string();
+        let product = self.product;
         self.tasks.spawn(async move {
             if !delay.is_zero() {
                 sleep(delay).await;
             }
-            let _ = tx.send(http::fetch_depth_snapshot(&upper).await);
+            let _ = tx.send(http::fetch_depth_snapshot(product, &upper).await);
         });
     }
 
@@ -463,11 +469,15 @@ impl Conn<'_> {
 
     fn spawn_open_interest(&mut self) {
         self.aux.last_oi = Some(Instant::now());
+        if !self.product.has_open_interest() {
+            return;
+        }
+        let product = self.product;
         let shared = Arc::clone(self.shared);
         let upper = self.upper.to_string();
         let inst = self.book.instrument().clone();
         self.tasks.spawn(async move {
-            match http::fetch_open_interest(&upper).await {
+            match http::fetch_open_interest(product, &upper).await {
                 Ok((qty, ts)) => {
                     let mut st = lock(&shared);
                     let px = st.mark.mark_price;
@@ -484,8 +494,9 @@ impl Conn<'_> {
     fn spawn_time_sync(&mut self) {
         self.aux.last_time = Some(Instant::now());
         let shared = Arc::clone(self.shared);
+        let product = self.product;
         self.tasks.spawn(async move {
-            match http::fetch_time_sample().await {
+            match http::fetch_time_sample(product).await {
                 Ok(sample) => {
                     lock(&shared).apply(clock_event(sample));
                 }

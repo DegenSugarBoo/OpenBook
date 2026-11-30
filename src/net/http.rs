@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
-use super::binance;
+use super::binance::{self, Product};
 use crate::models::{ExchangeInfoResponse, RestDepthResponse, ServerTimeResponse};
 
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static EXCHANGE_INFO: tokio::sync::OnceCell<Arc<ExchangeInfoResponse>> =
+    tokio::sync::OnceCell::const_new();
+static EXCHANGE_INFO_COINM: tokio::sync::OnceCell<Arc<ExchangeInfoResponse>> =
     tokio::sync::OnceCell::const_new();
 
 /// The process-wide client: connection reuse, bounded connect and total time.
@@ -43,34 +45,51 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub async fn fetch_depth_snapshot(symbol_upper: &str) -> Result<RestDepthResponse, String> {
-    get_json(&binance::depth_snapshot_url(symbol_upper)).await
+pub async fn fetch_depth_snapshot(
+    product: Product,
+    symbol_upper: &str,
+) -> Result<RestDepthResponse, String> {
+    get_json(&product.depth_snapshot_url(symbol_upper)).await
 }
 
-/// One `/fapi/v1/time` round trip: `(local_before, local_after, server_time)`.
-pub async fn fetch_time_sample() -> Result<(i64, i64, i64), String> {
+/// One Binance time round trip: `(local_before, local_after, server_time)`.
+pub async fn fetch_time_sample(product: Product) -> Result<(i64, i64, i64), String> {
     let before = now_ms() as i64;
-    let resp: ServerTimeResponse = get_json(&binance::time_url()).await?;
+    let resp: ServerTimeResponse = get_json(&product.time_url()).await?;
     let after = now_ms() as i64;
     Ok((before, after, resp.server_time as i64))
 }
 
-/// `/fapi/v1/openInterest`: `(open_interest_qty, exchange_time_ms)`.
-pub async fn fetch_open_interest(symbol_upper: &str) -> Result<(f64, u64), String> {
-    let oi: binance::RestOpenInterest = get_json(&binance::open_interest_url(symbol_upper)).await?;
+/// `openInterest`: `(qty in venue units, exchange_time_ms)`.
+pub async fn fetch_open_interest(
+    product: Product,
+    symbol_upper: &str,
+) -> Result<(f64, u64), String> {
+    let oi: binance::RestOpenInterest = get_json(&product.open_interest_url(symbol_upper)).await?;
     let qty = oi.qty().ok_or("bad openInterest value")?;
     Ok((qty, if oi.time > 0 { oi.time } else { now_ms() }))
 }
 
-/// Full exchange info, fetched at most once per process (concurrent callers
-/// share the one request). Failures are not cached.
-pub async fn exchange_info() -> Result<Arc<ExchangeInfoResponse>, String> {
-    EXCHANGE_INFO
-        .get_or_try_init(|| async {
-            get_json::<ExchangeInfoResponse>(&binance::exchange_info_url())
+/// Exchange info. Futures catalogs are fetched at most once per process
+/// (concurrent callers share the one request); failures are not cached.
+pub async fn exchange_info(
+    product: Product,
+    symbol_upper: &str,
+) -> Result<Arc<ExchangeInfoResponse>, String> {
+    let cell = match product {
+        Product::Usdm => &EXCHANGE_INFO,
+        Product::Coinm => &EXCHANGE_INFO_COINM,
+        Product::Spot => {
+            return get_json::<ExchangeInfoResponse>(&product.exchange_info_url(symbol_upper))
                 .await
                 .map(Arc::new)
-        })
-        .await
-        .cloned()
+        }
+    };
+    cell.get_or_try_init(|| async {
+        get_json::<ExchangeInfoResponse>(&product.exchange_info_url(symbol_upper))
+            .await
+            .map(Arc::new)
+    })
+    .await
+    .cloned()
 }

@@ -12,7 +12,7 @@ mod workspace;
 #[global_allocator]
 static ALLOCATOR: dhat::Alloc = dhat::Alloc;
 
-pub use net::{spawn_ticker_task, spawn_ws_task};
+pub use net::{spawn_market_task, spawn_ticker_task};
 
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;

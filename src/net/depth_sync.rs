@@ -59,9 +59,19 @@ pub enum SyncPhase {
     },
 }
 
+/// How consecutive diffs chain together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeqRule {
+    /// Futures: each diff's `pu` equals the previous diff's `u`.
+    PrevId,
+    /// Spot: each diff's `U` is the previous diff's `u + 1` (no `pu`).
+    Contiguous,
+}
+
 #[derive(Clone, Debug)]
 pub struct DepthSync {
     phase: SyncPhase,
+    rule: SeqRule,
 }
 
 impl Default for DepthSync {
@@ -72,8 +82,13 @@ impl Default for DepthSync {
 
 impl DepthSync {
     pub fn new() -> Self {
+        Self::with_rule(SeqRule::PrevId)
+    }
+
+    pub fn with_rule(rule: SeqRule) -> Self {
         Self {
             phase: SyncPhase::AwaitSnapshot,
+            rule,
         }
     }
 
@@ -116,9 +131,15 @@ impl DepthSync {
         match self.phase {
             SyncPhase::AwaitSnapshot => SyncAction::Buffered,
             SyncPhase::Bridging { snapshot_id } => {
-                if ids.last < snapshot_id {
+                // Spot drops u <= id and bridges with U <= id + 1; futures drops
+                // u < id and bridges with U <= id.
+                let (stale, bridges) = match self.rule {
+                    SeqRule::PrevId => (ids.last < snapshot_id, ids.first <= snapshot_id),
+                    SeqRule::Contiguous => (ids.last <= snapshot_id, ids.first <= snapshot_id + 1),
+                };
+                if stale {
                     SyncAction::Skip
-                } else if ids.first <= snapshot_id {
+                } else if bridges {
                     self.phase = SyncPhase::Live { last_u: ids.last };
                     SyncAction::Apply
                 } else {
@@ -130,7 +151,10 @@ impl DepthSync {
             SyncPhase::Live { last_u } => {
                 if ids.last <= last_u {
                     SyncAction::Skip
-                } else if ids.prev == last_u {
+                } else if match self.rule {
+                    SeqRule::PrevId => ids.prev == last_u,
+                    SeqRule::Contiguous => ids.first == last_u + 1,
+                } {
                     self.phase = SyncPhase::Live { last_u: ids.last };
                     SyncAction::Apply
                 } else {

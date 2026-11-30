@@ -174,10 +174,10 @@ async fn live_depth_and_trades_arrive() {
     use futures_util::StreamExt;
     use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-    let (mut depth, _) = connect_async(&binance::depth_ws_url("btcusdt"))
+    let (mut depth, _) = connect_async(&binance::Product::Usdm.depth_ws_url("btcusdt"))
         .await
         .expect("depth connect");
-    let (mut market, _) = connect_async(&binance::market_ws_url("btcusdt"))
+    let (mut market, _) = connect_async(&binance::Product::Usdm.market_ws_url("btcusdt"))
         .await
         .expect("market connect");
 
@@ -211,6 +211,7 @@ async fn live_session_reaches_live_state() {
     let shared = Arc::new(Mutex::new(SharedState::new()));
     let (handle, shutdown) = ShutdownHandle::new();
     let task = tokio::spawn(session::run_session(
+        binance::Product::Usdm,
         "btcusdt".into(),
         Arc::clone(&shared),
         shutdown,
@@ -232,4 +233,93 @@ async fn live_session_reaches_live_state() {
         .expect("session stops on shutdown")
         .unwrap();
     assert_eq!(lock(&shared).conn, ConnState::Stopped);
+}
+
+/// Prints the first frames of a WebSocket: `PROBE_URL`, optional `PROBE_SEND`,
+/// `PROBE_N` (default 5). A development aid for new venues.
+#[test]
+#[ignore]
+fn probe_ws() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    let url = std::env::var("PROBE_URL").expect("PROBE_URL");
+    let n: usize = std::env::var("PROBE_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (mut ws, _) = connect_async(url.as_str()).await.expect("connect");
+        if let Some(msg) = std::env::var("PROBE_SEND").ok().filter(|m| !m.is_empty()) {
+            ws.send(Message::Text(msg.into())).await.unwrap();
+        }
+        let mut seen = 0;
+        while seen < n {
+            match tokio::time::timeout(Duration::from_secs(8), ws.next()).await {
+                Ok(Some(Ok(Message::Text(t)))) => {
+                    let t = t.to_string();
+                    println!("FRAME {}", &t[..t.len().min(700)]);
+                    seen += 1;
+                }
+                Ok(Some(Ok(_))) => {}
+                other => {
+                    println!("END {other:?}");
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// Every venue reaches Live with a two-sided book. Network; run with
+/// `cargo test --release live_all_venues -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn live_all_venues() {
+    use crate::market::{MarketId, Venue};
+    let cases = [
+        (Venue::BinanceUsdm, "btcusdt"),
+        (Venue::BinanceCoinm, "btcusd_perp"),
+        (Venue::BinanceSpot, "btcusdt"),
+        (Venue::BybitLinear, "BTCUSDT"),
+        (Venue::BybitInverse, "BTCUSD"),
+        (Venue::BybitSpot, "BTCUSDT"),
+        (Venue::Hyperliquid, "BTC"),
+        (Venue::Hyperliquid, "xyz:TSLA"),
+    ];
+    let mut handles = Vec::new();
+    for (venue, sym) in cases {
+        let id = MarketId::new(venue, sym);
+        let shared = Arc::new(Mutex::new(SharedState::new()));
+        let (h, shutdown) = ShutdownHandle::new();
+        spawn_market_task(&id, Arc::clone(&shared), shutdown, None);
+        handles.push((id, shared, h));
+    }
+    std::thread::sleep(Duration::from_secs(20));
+    let mut failed = Vec::new();
+    for (id, shared, h) in &handles {
+        let st = lock(shared);
+        let (b, a) = (st.order_book.best_bid(), st.order_book.best_ask());
+        let inst = st
+            .instrument
+            .as_ref()
+            .map(|i| (i.tick_size, i.contract_size, i.kind));
+        println!(
+            "{id:<22} {:?} bids={} asks={} bb={b:?} ba={a:?} trades={} mark={:.2} oi={:.0} inst={inst:?} msg={}",
+            st.conn,
+            st.order_book.bids.len(),
+            st.order_book.asks.len(),
+            st.trade_history.trades.len(),
+            st.mark.mark_price,
+            st.oi.oi_notional,
+            st.status_msg
+        );
+        let ok =
+            st.conn == ConnState::Live && matches!((b, a), (Some((b, _)), Some((a, _))) if b < a);
+        if !ok {
+            failed.push(id.to_string());
+        }
+        h.trigger();
+    }
+    assert!(failed.is_empty(), "not live: {failed:?}");
 }

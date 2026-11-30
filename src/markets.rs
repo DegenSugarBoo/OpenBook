@@ -96,14 +96,7 @@ impl Markets {
         let shared = Arc::new(Mutex::new(SharedState::new()));
         let shutdown = if self.spawn {
             let (handle, shutdown) = ShutdownHandle::new();
-            match id.venue {
-                Venue::BinanceUsdm => crate::net::spawn_ws_task(
-                    id.symbol.to_lowercase(),
-                    Arc::clone(&shared),
-                    shutdown,
-                    self.on_data.clone(),
-                ),
-            }
+            crate::net::spawn_market_task(id, Arc::clone(&shared), shutdown, self.on_data.clone());
             Some(handle)
         } else {
             None
