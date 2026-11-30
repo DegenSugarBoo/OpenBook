@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::time::{interval_at, sleep, sleep_until, Instant, MissedTickBehavior};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::tungstenite::Message;
 
 use super::bybit::{self, BybitBook};
 use super::http::{self, now_ms};
@@ -307,7 +307,7 @@ async fn run_connection(
     let url = book.url(venue);
     let mut ws = tokio::select! {
         _ = shutdown.wait() => return End::Shutdown,
-        r = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(url.as_str())) => match r {
+        r = tokio::time::timeout(CONNECT_TIMEOUT, super::dns::ws_connect(url.as_str())) => match r {
             Ok(Ok((ws, _))) => ws,
             Ok(Err(e)) => return failed(format!("WebSocket error: {e}"), None),
             Err(_) => return failed("WebSocket connect timeout".into(), None),

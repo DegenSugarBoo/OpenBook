@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use tokio::time::{sleep, sleep_until, Instant};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::tungstenite::Message;
 
 use super::binance::{self, RestTicker24hr, TickerRow};
 use super::{backoff_ms, jitter, lock, OnData, Shutdown, Wake};
@@ -135,7 +135,7 @@ pub async fn run_ticker_session(
         if shutdown.is_set() {
             return;
         }
-        let connect = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(&url));
+        let connect = tokio::time::timeout(CONNECT_TIMEOUT, super::dns::ws_connect(url.as_str()));
         let ws = tokio::select! {
             _ = shutdown.wait() => return,
             r = connect => match r {

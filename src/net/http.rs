@@ -22,6 +22,7 @@ pub fn client() -> &'static reqwest::Client {
             .timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(60))
             .user_agent("openbook")
+            .dns_resolver(std::sync::Arc::new(super::dns::DohResolver))
             .build()
             .expect("failed to build HTTP client")
     })

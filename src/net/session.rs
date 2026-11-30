@@ -17,7 +17,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{interval_at, sleep, sleep_until, Instant, MissedTickBehavior};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::tungstenite::Message;
 
 use super::binance::{self, MarketEvent, Product};
 use super::binance_book::{BinanceBook, Step};
@@ -201,7 +201,10 @@ async fn run_connection(
     let market_url = product.market_ws_url(symbol);
     let connect = async {
         tokio::time::timeout(CONNECT_TIMEOUT, async {
-            tokio::try_join!(connect_async(&depth_url), connect_async(&market_url))
+            tokio::try_join!(
+                super::dns::ws_connect(depth_url.as_str()),
+                super::dns::ws_connect(market_url.as_str())
+            )
         })
         .await
     };

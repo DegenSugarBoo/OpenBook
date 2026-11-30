@@ -18,6 +18,7 @@ pub mod bybit;
 pub mod catalogs;
 pub mod combine;
 pub mod depth_sync;
+pub mod dns;
 pub mod http;
 pub mod hyperliquid;
 pub mod push_session;
