@@ -55,6 +55,27 @@ pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, String> {
     resp.json::<T>().await.map_err(|e| e.to_string())
 }
 
+/// GET `url` and return the body as text.
+pub async fn get_text(url: &str) -> Result<String, String> {
+    text(send(|c| c.get(url)).await?).await
+}
+
+/// POST a JSON `body` to `url` and return the response body as text.
+pub async fn post_text(url: &str, body: String) -> Result<String, String> {
+    let resp = send(|c| {
+        c.post(url)
+            .header("content-type", "application/json")
+            .body(body.clone())
+    })
+    .await?;
+    text(resp).await
+}
+
+async fn text(resp: reqwest::Response) -> Result<String, String> {
+    let resp = resp.error_for_status().map_err(|e| e.to_string())?;
+    resp.text().await.map_err(|e| e.to_string())
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

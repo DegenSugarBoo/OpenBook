@@ -11,9 +11,9 @@ use tokio::time::{interval_at, sleep, sleep_until, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::bybit::{self, BybitBook};
-use super::http::{self, now_ms};
+use super::http::{get_text, now_ms, post_text};
 use super::hyperliquid::{self, HlBook};
-use super::{backoff_ms, jitter, lock, OnData, Shutdown, Wake};
+use super::{backoff_ms, jitter, lock, reconnect, set_conn, ConnEnd, OnData, Shutdown, Wake};
 use crate::market::{FeedEvent, Instrument, Venue};
 use crate::models::{ConnState, SharedState};
 
@@ -26,7 +26,6 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 const HOUSEKEEP_PERIOD: Duration = Duration::from_millis(50);
 const TIME_PERIOD: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const HEALTHY_AFTER: Duration = Duration::from_secs(10);
 const MAX_RESYNCS_PER_MINUTE: usize = 4;
 /// Hyperliquid's `l2Book` socket channel pushes only every ~11 s (main dex and
 /// HIP-3 alike), so depth comes from polling the REST book; `bbo` keeps the
@@ -44,34 +43,6 @@ pub(super) fn hl_poll_interval(active: usize) -> Duration {
     HL_BOOK_POLL_MIN.max(HL_BOOK_POLL_PER_MARKET * active.max(1) as u32)
 }
 
-fn set_conn(shared: &Mutex<SharedState>, conn: ConnState, msg: impl Into<String>) {
-    lock(shared).apply(FeedEvent::Status(conn, msg.into()));
-}
-
-async fn fetch_text(url: &str) -> Result<String, String> {
-    http::send(|c| c.get(url))
-        .await?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
-        .map_err(|e| e.to_string())
-}
-
-async fn post_text(url: &str, body: String) -> Result<String, String> {
-    http::send(|c| {
-        c.post(url)
-            .header("content-type", "application/json")
-            .body(body.clone())
-    })
-    .await?
-    .error_for_status()
-    .map_err(|e| e.to_string())?
-    .text()
-    .await
-    .map_err(|e| e.to_string())
-}
-
 /// Looks the instrument up; `Ok(None)` means the venue does not list it.
 async fn fetch_instrument(venue: Venue, symbol: &str) -> Result<Option<Instrument>, String> {
     match venue {
@@ -82,7 +53,7 @@ async fn fetch_instrument(venue: Venue, symbol: &str) -> Result<Option<Instrumen
             Ok(hyperliquid::instrument(symbol, &assets))
         }
         _ => {
-            let body = fetch_text(&bybit::instrument_url(venue, symbol)).await?;
+            let body = get_text(&bybit::instrument_url(venue, symbol)).await?;
             bybit::parse_instrument(venue, &body)
         }
     }
@@ -183,7 +154,7 @@ impl Adapter {
 
 async fn fetch_time_sample() -> Result<FeedEvent, String> {
     let before = now_ms() as i64;
-    let body = fetch_text(&bybit::time_url()).await?;
+    let body = get_text(&bybit::time_url()).await?;
     let after = now_ms() as i64;
     let server = bybit::parse_time(&body).ok_or("bad time response")?;
     Ok(FeedEvent::ClockSample {
@@ -191,14 +162,6 @@ async fn fetch_time_sample() -> Result<FeedEvent, String> {
         local_after: after,
         server,
     })
-}
-
-enum End {
-    Shutdown,
-    Failed {
-        reason: String,
-        live_for: Option<Duration>,
-    },
 }
 
 /// Runs until shutdown. Never returns on network errors.
@@ -257,31 +220,9 @@ pub async fn run_session(
             }
         };
 
-        match run_connection(venue, &upper, inst, &shared, &shutdown, &mut wake).await {
-            End::Shutdown => break,
-            End::Failed { reason, live_for } => {
-                if live_for.is_some_and(|d| d >= HEALTHY_AFTER) {
-                    attempt = 0;
-                }
-                attempt = attempt.saturating_add(1);
-                let delay = backoff_ms(attempt, jitter());
-                tracing::warn!("{upper}: {reason}; retry #{attempt} in {delay} ms");
-                set_conn(
-                    &shared,
-                    ConnState::Reconnecting {
-                        attempt,
-                        retry_at_ms: now_ms() + delay,
-                    },
-                    format!(
-                        "Reconnecting in {:.1}s (attempt {attempt}): {reason}",
-                        delay as f64 / 1000.0
-                    ),
-                );
-                tokio::select! {
-                    _ = shutdown.wait() => break,
-                    _ = sleep(Duration::from_millis(delay)) => {}
-                }
-            }
+        let end = run_connection(venue, &upper, inst, &shared, &shutdown, &mut wake).await;
+        if !reconnect(end, &shared, &shutdown, &mut attempt, &upper).await {
+            break;
         }
     }
     set_conn(&shared, ConnState::Stopped, "Stopped");
@@ -294,13 +235,13 @@ async fn run_connection(
     shared: &Arc<Mutex<SharedState>>,
     shutdown: &Shutdown,
     wake: &mut Wake,
-) -> End {
+) -> ConnEnd {
     set_conn(
         shared,
         ConnState::Connecting,
         format!("Connecting to {upper}..."),
     );
-    let failed = |reason: String, live: Option<Instant>| End::Failed {
+    let failed = |reason: String, live: Option<Instant>| ConnEnd::Failed {
         reason,
         live_for: live.map(|t| t.elapsed()),
     };
@@ -314,7 +255,7 @@ async fn run_connection(
 
     let url = book.url(venue);
     let mut ws = tokio::select! {
-        _ = shutdown.wait() => return End::Shutdown,
+        _ = shutdown.wait() => return ConnEnd::Shutdown,
         r = tokio::time::timeout(CONNECT_TIMEOUT, super::dns::ws_connect(url.as_str())) => match r {
             Ok(Ok((ws, _))) => ws,
             Ok(Err(e)) => return failed(format!("WebSocket error: {e}"), None),
@@ -384,7 +325,7 @@ async fn run_connection(
 
     let end = loop {
         tokio::select! {
-            _ = shutdown.wait() => break End::Shutdown,
+            _ = shutdown.wait() => break ConnEnd::Shutdown,
             _ = sleep_until(last_frame + WATCHDOG) => {
                 break failed("no data for 30 s".into(), first_live);
             }
@@ -472,7 +413,7 @@ async fn run_connection(
     if let Some(p) = poller {
         p.abort();
     }
-    if matches!(end, End::Shutdown) {
+    if matches!(end, ConnEnd::Shutdown) {
         set_conn(shared, ConnState::Stopped, "Stopped");
     }
     end

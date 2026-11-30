@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 use super::binance::{self, MarketEvent, Product};
 use super::binance_book::{BinanceBook, Step};
 use super::http::{self, now_ms};
-use super::{backoff_ms, jitter, lock, OnData, Shutdown, Wake};
+use super::{lock, reconnect, set_conn, ConnEnd, OnData, Shutdown, Wake};
 use crate::market::{FeedEvent, Instrument};
 use crate::models::*;
 
@@ -38,14 +38,8 @@ const HOUSEKEEP_PERIOD: Duration = Duration::from_millis(50);
 /// Binance cuts futures sockets after 24 h; rotate before that.
 const ROTATE_AFTER: Duration = Duration::from_secs(23 * 3600 + 30 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// A connection that stayed up this long resets the backoff attempt counter.
-const HEALTHY_AFTER: Duration = Duration::from_secs(10);
 const MAX_RESYNCS_PER_MINUTE: usize = 4;
 const MAX_SNAPSHOT_FAILURES: u32 = 3;
-
-fn set_conn(shared: &Mutex<SharedState>, conn: ConnState, msg: impl Into<String>) {
-    lock(shared).apply(FeedEvent::Status(conn, msg.into()));
-}
 
 fn clock_event((local_before, local_after, server): (i64, i64, i64)) -> FeedEvent {
     FeedEvent::ClockSample {
@@ -61,16 +55,6 @@ struct Aux {
     instrument: Option<Instrument>,
     last_oi: Option<Instant>,
     last_time: Option<Instant>,
-}
-
-enum ConnEnd {
-    Shutdown,
-    /// Planned rotation: reconnect immediately.
-    Rotate,
-    Failed {
-        reason: String,
-        live_for: Option<Duration>,
-    },
 }
 
 /// Runs until shutdown. Never returns on network errors.
@@ -125,35 +109,8 @@ pub async fn run_session(
             product, &symbol, &upper, instrument, &shared, &shutdown, &mut wake, &mut aux,
         )
         .await;
-        match outcome {
-            ConnEnd::Shutdown => break,
-            ConnEnd::Rotate => {
-                attempt = 0;
-                continue;
-            }
-            ConnEnd::Failed { reason, live_for } => {
-                if live_for.is_some_and(|d| d >= HEALTHY_AFTER) {
-                    attempt = 0;
-                }
-                attempt = attempt.saturating_add(1);
-                let delay = backoff_ms(attempt, jitter());
-                tracing::warn!("{upper}: {reason}; retry #{attempt} in {delay} ms");
-                set_conn(
-                    &shared,
-                    ConnState::Reconnecting {
-                        attempt,
-                        retry_at_ms: now_ms() + delay,
-                    },
-                    format!(
-                        "Reconnecting in {:.1}s (attempt {attempt}): {reason}",
-                        delay as f64 / 1000.0
-                    ),
-                );
-                tokio::select! {
-                    _ = shutdown.wait() => break,
-                    _ = sleep(Duration::from_millis(delay)) => {}
-                }
-            }
+        if !reconnect(outcome, &shared, &shutdown, &mut attempt, &upper).await {
+            break;
         }
     }
     set_conn(&shared, ConnState::Stopped, "Stopped");

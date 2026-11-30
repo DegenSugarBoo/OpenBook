@@ -10,6 +10,7 @@ use serde::Deserialize;
 use tokio::time::sleep;
 
 use super::binance::{Product, RestTicker24hr, TickerRow};
+use super::http::{get_text, post_text};
 use super::hyperliquid;
 use super::{backoff_ms, jitter, lock, OnData, Shutdown, Wake};
 use crate::market::Venue;
@@ -165,39 +166,15 @@ pub fn hyperliquid_rows(body: &str) -> Result<Vec<CatalogRow>, String> {
         .collect())
 }
 
-async fn get(url: &str) -> Result<String, String> {
-    super::http::send(|c| c.get(url))
-        .await?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
-        .map_err(|e| e.to_string())
-}
-
-async fn post(body: String) -> Result<String, String> {
-    super::http::send(|c| {
-        c.post(hyperliquid::INFO_URL)
-            .header("content-type", "application/json")
-            .body(body.clone())
-    })
-    .await?
-    .error_for_status()
-    .map_err(|e| e.to_string())?
-    .text()
-    .await
-    .map_err(|e| e.to_string())
-}
-
 async fn fetch_rows(venue: Venue) -> Result<Vec<CatalogRow>, String> {
     match venue {
         Venue::BinanceSpot => binance_rows(
             Product::Spot,
-            &get("https://api.binance.com/api/v3/ticker/24hr").await?,
+            &get_text("https://api.binance.com/api/v3/ticker/24hr").await?,
         ),
         Venue::BinanceCoinm => binance_rows(
             Product::Coinm,
-            &get("https://dapi.binance.com/dapi/v1/ticker/24hr").await?,
+            &get_text("https://dapi.binance.com/dapi/v1/ticker/24hr").await?,
         ),
         Venue::BybitLinear | Venue::BybitInverse | Venue::BybitSpot => {
             let url = format!(
@@ -205,9 +182,10 @@ async fn fetch_rows(venue: Venue) -> Result<Vec<CatalogRow>, String> {
                 super::bybit::REST_BASE,
                 super::bybit::category(venue)
             );
-            bybit_rows(venue, &get(&url).await?)
+            bybit_rows(venue, &get_text(&url).await?)
         }
         Venue::Hyperliquid => {
+            let post = |body| post_text(hyperliquid::INFO_URL, body);
             let dexs =
                 hyperliquid::parse_perp_dexs(&post(hyperliquid::PERP_DEXS_REQUEST.into()).await?);
             let mut rows = hyperliquid_rows(&post(hyperliquid::meta_request(None)).await?)?;

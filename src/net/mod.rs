@@ -29,8 +29,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::market::MarketId;
-use crate::models::{PickerSharedState, SharedState};
+use crate::market::{FeedEvent, MarketId};
+use crate::models::{ConnState, PickerSharedState, SharedState};
 
 /// Callback invoked (throttled) when new data was applied, so the UI can
 /// repaint on data instead of on a timer.
@@ -194,6 +194,66 @@ pub fn jitter() -> f64 {
 /// Poison-tolerant lock: a panic on another thread must not take the UI down.
 pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A connection that stayed up this long resets the backoff attempt counter.
+const HEALTHY_AFTER: Duration = Duration::from_secs(10);
+
+fn set_conn(shared: &Mutex<SharedState>, conn: ConnState, msg: impl Into<String>) {
+    lock(shared).apply(FeedEvent::Status(conn, msg.into()));
+}
+
+/// How a market-data connection ended.
+enum ConnEnd {
+    Shutdown,
+    /// Planned rotation: reconnect immediately.
+    Rotate,
+    Failed {
+        reason: String,
+        live_for: Option<Duration>,
+    },
+}
+
+/// Handles the end of a connection. A failure counts as an attempt (reset
+/// after a healthy run), shows the countdown and waits out the backoff.
+/// Returns false when the session should stop.
+async fn reconnect(
+    end: ConnEnd,
+    shared: &Mutex<SharedState>,
+    shutdown: &Shutdown,
+    attempt: &mut u32,
+    upper: &str,
+) -> bool {
+    let (reason, live_for) = match end {
+        ConnEnd::Shutdown => return false,
+        ConnEnd::Rotate => {
+            *attempt = 0;
+            return true;
+        }
+        ConnEnd::Failed { reason, live_for } => (reason, live_for),
+    };
+    if live_for.is_some_and(|d| d >= HEALTHY_AFTER) {
+        *attempt = 0;
+    }
+    *attempt = attempt.saturating_add(1);
+    let attempt = *attempt;
+    let delay = backoff_ms(attempt, jitter());
+    tracing::warn!("{upper}: {reason}; retry #{attempt} in {delay} ms");
+    set_conn(
+        shared,
+        ConnState::Reconnecting {
+            attempt,
+            retry_at_ms: http::now_ms() + delay,
+        },
+        format!(
+            "Reconnecting in {:.1}s (attempt {attempt}): {reason}",
+            delay as f64 / 1000.0
+        ),
+    );
+    tokio::select! {
+        _ = shutdown.wait() => false,
+        _ = tokio::time::sleep(Duration::from_millis(delay)) => true,
+    }
 }
 
 /// Spawn the market-data session for `id` on the shared runtime. It runs
