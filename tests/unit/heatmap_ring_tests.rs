@@ -1,4 +1,4 @@
-use super::{nice_bucket, HeatRing};
+use super::{nice_bucket, ramp, HeatRing, HEATMAP_BG, LUT_N};
 use crate::models::DepthSlice;
 use std::sync::Arc;
 
@@ -117,4 +117,83 @@ fn upload_and_paint_run_headless() {
             eframe::egui::Rect::from_min_size(Default::default(), eframe::egui::vec2(200.0, 100.0));
         ring.paint(&painter, rect, 900.0, 1_600.0, 1_600.0, 99.0, 101.0);
     });
+}
+
+#[test]
+fn bucket_is_never_finer_than_a_pixel() {
+    // 2 price units over 200 px: one row must span at least 0.01 units.
+    let mut ring = HeatRing::new(16, 2048);
+    ring.set_view_height(200.0);
+    ring.sync(&[slice(1_000, 100.0, 1.0)], 99.0, 101.0, 0.001, 0.0);
+    assert!(ring.bucket() >= 2.0 / 200.0 - 1e-12, "{}", ring.bucket());
+    // Without the hint the grid is finer (about span * COVER / rows).
+    let mut free = HeatRing::new(16, 2048);
+    free.sync(&[slice(1_000, 100.0, 1.0)], 99.0, 101.0, 0.001, 0.0);
+    assert!(free.bucket() < ring.bucket());
+}
+
+#[test]
+fn ramp_is_monotonic_in_luminance_and_clears_the_background() {
+    let lum = |c: eframe::egui::Color32| {
+        0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
+    };
+    let mut prev = lum(HEATMAP_BG);
+    for i in 0..LUT_N {
+        let l = lum(ramp(i as f32 / (LUT_N - 1) as f32));
+        assert!(l > prev - 0.5, "luminance dips at {i}: {l} < {prev}");
+        prev = l;
+    }
+    // Thinnest visible liquidity is distinguishable from empty cells.
+    assert!(lum(ramp(0.0)) > lum(HEATMAP_BG) + 4.0);
+}
+
+#[test]
+fn bid_and_ask_cells_share_one_ramp() {
+    let ring = HeatRing::new(4, 4);
+    assert_eq!(ring.ramp_color(0.7), ring.ramp_color(0.7));
+    assert_eq!(ring.color(3.0, 1.0), ring.color(-3.0, 1.0));
+}
+
+#[test]
+fn color_scale_follows_the_visible_window() {
+    let mut slices = Vec::new();
+    for c in 0..20u64 {
+        slices.push(slice(1_000 + c * 250, 100.0, 100.0));
+    }
+    for c in 20..40u64 {
+        slices.push(slice(1_000 + c * 250, 100.0, 1.0));
+    }
+    let mut all = HeatRing::new(64, 512);
+    all.sync(&slices, 99.0, 101.0, 0.1, 0.0);
+    assert!(all.scale().1 > 50.0, "{:?}", all.scale());
+
+    let mut recent = HeatRing::new(64, 512);
+    recent.set_visible_time(1_000.0 + 25.0 * 250.0, 1_000.0 + 40.0 * 250.0);
+    recent.sync(&slices, 99.0, 101.0, 0.1, 0.0);
+    assert!(recent.scale().1 < 2.0, "{:?}", recent.scale());
+}
+
+#[test]
+fn color_scale_drifts_instead_of_jumping() {
+    let mut ring = HeatRing::new(256, 512);
+    let mut slices: Vec<_> = (0..4u64)
+        .map(|c| slice(1_000 + c * 250, 100.0, 1.0))
+        .collect();
+    ring.sync(&slices, 99.0, 101.0, 0.1, 0.0);
+    let start = ring.scale().1;
+    // A 100x bigger book arrives: the ceiling must not follow in one step.
+    for c in 4..4 + 16u64 {
+        slices.push(slice(1_000 + c * 250, 100.0, 100.0));
+        ring.sync(&slices, 99.0, 101.0, 0.1, 0.0);
+    }
+    let first = ring.scale().1;
+    assert!(
+        first > start && first < 100.0 * start * 0.5,
+        "{start} -> {first}"
+    );
+    for c in 20..20 + 160u64 {
+        slices.push(slice(1_000 + c * 250, 100.0, 100.0));
+        ring.sync(&slices, 99.0, 101.0, 0.1, 0.0);
+    }
+    assert!(ring.scale().1 > 50.0, "{:?}", ring.scale());
 }

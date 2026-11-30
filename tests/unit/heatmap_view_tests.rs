@@ -84,3 +84,36 @@ fn bubble_outline_cell_keeps_stroke_near_one_point() {
     assert_eq!(ring_cell(26.0), 4);
     assert!(ring_cell(8.0) <= ring_cell(14.0));
 }
+
+#[test]
+fn legend_draws_only_once_a_scale_exists_and_stays_inside_the_plot() {
+    use crate::models::DepthSlice;
+    use eframe::egui::{self, pos2, vec2, Rect};
+    use std::sync::Arc;
+
+    let data = Rect::from_min_size(pos2(10.0, 10.0), vec2(600.0, 400.0));
+    let shapes_for = |view: &HeatmapView| {
+        let ctx = egui::Context::default();
+        let out = ctx.run_pass(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            view.draw_legend(&painter, data);
+        });
+        out.shapes
+    };
+    let mut view = HeatmapView::new();
+    assert!(shapes_for(&view).is_empty());
+
+    let levels: Vec<(f64, f64)> = (1..=20)
+        .rev()
+        .map(|i| (100.0 - i as f64 * 0.1, 2.0))
+        .chain((1..=20).map(|i| (100.0 + i as f64 * 0.1, 3.0)))
+        .collect();
+    let slice = Arc::new(DepthSlice::from_levels(1_000, &levels, 20));
+    view.ring.sync(&[slice], 99.0, 101.0, 0.1, 0.0);
+    let shapes = shapes_for(&view);
+    assert!(!shapes.is_empty());
+    for s in &shapes {
+        let r = s.shape.visual_bounding_rect();
+        assert!(data.contains_rect(r), "legend leaves the plot: {r:?}");
+    }
+}

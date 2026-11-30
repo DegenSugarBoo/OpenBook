@@ -37,13 +37,18 @@ const COARSEN_AT: f64 = 2.0;
 const REFINE_AT: f64 = 3.0;
 /// Re-derive the color scale every this many ingested columns (16 × 250 ms = 4 s).
 const RESCAN_EVERY: u32 = 16;
-/// Recolor everything only when the scale moves by more than this fraction.
-const RESCALE_TOLERANCE: f32 = 0.15;
+/// Recolor everything only when the smoothed scale is this far (fraction) from the applied one.
+const RESCALE_TOLERANCE: f32 = 0.06;
+/// Each rescan moves the smoothed scale this fraction of the way (geometric)
+/// toward the visible window's percentiles, so the colours drift, not jump.
+const SCALE_EMA: f32 = 0.4;
 /// Cells at or above this percentile of non-empty cells render at full brightness.
 const CEILING_PERCENTILE: f64 = 0.995;
 /// Sample at most this many cells when estimating percentiles.
 const PERCENTILE_SAMPLES: usize = 40_000;
 const LUT_N: usize = 256;
+/// Depth column spacing (ms), for including the column that is still on screen at the left edge.
+const DEPTH_COLUMN_MS: f64 = crate::models::DEPTH_COLUMN_INTERVAL_MS as f64;
 
 pub const HEATMAP_BG: Color32 = Color32::from_rgb(13, 17, 23);
 
@@ -76,13 +81,21 @@ pub struct HeatRing {
     /// Contrast exponent applied after the log mapping (1 = neutral, <1 brighter).
     gamma: f32,
     since_rescan: u32,
-    lut_bid: Vec<Color32>,
-    lut_ask: Vec<Color32>,
+    lut: Vec<Color32>,
     texture: Option<TextureHandle>,
     full_dirty: bool,
     dirty_slots: Vec<usize>,
     scratch: Vec<(f32, f32)>,
     regrids: u64,
+    /// Height of the drawn heatmap in pixels (0 = unknown). Used to keep the
+    /// grid from being finer than the screen, which would alias under filtering.
+    view_px_h: f32,
+    /// Visible time window (ms); the color scale is derived from what is on screen.
+    view_t: (f64, f64),
+    /// Visible price window.
+    view_p: (f64, f64),
+    /// Smoothed `(reference, ceiling)`; the applied scale follows it in steps.
+    ema: (f32, f32),
 }
 
 impl HeatRing {
@@ -103,17 +116,42 @@ impl HeatRing {
             scale_ref: 1.0,
             gamma: 1.0,
             since_rescan: 0,
-            lut_bid: (0..LUT_N)
-                .map(|i| ramp(i as f32 / (LUT_N - 1) as f32, true))
-                .collect(),
-            lut_ask: (0..LUT_N)
-                .map(|i| ramp(i as f32 / (LUT_N - 1) as f32, false))
+            lut: (0..LUT_N)
+                .map(|i| ramp(i as f32 / (LUT_N - 1) as f32))
                 .collect(),
             texture: None,
             full_dirty: true,
             dirty_slots: Vec::new(),
             scratch: vec![(0.0, 0.0); rows],
             regrids: 0,
+            view_px_h: 0.0,
+            view_t: (0.0, f64::MAX),
+            view_p: (f64::MIN, f64::MAX),
+            ema: (0.0, 0.0),
+        }
+    }
+
+    /// Tell the ring how tall the heatmap is on screen, in pixels. At regrid
+    /// time the bucket is then chosen so one row covers at least one pixel:
+    /// the texture is never minified, so thin walls cannot be skipped.
+    pub fn set_view_height(&mut self, px: f32) {
+        self.view_px_h = if px.is_finite() && px > 0.0 { px } else { 0.0 };
+    }
+
+    /// The time window on screen (ms); the color scale follows it.
+    pub fn set_visible_time(&mut self, t0: f64, t1: f64) {
+        if t1 > t0 {
+            self.view_t = (t0, t1);
+        }
+    }
+
+    /// Ideal bucket size for a view spanning `span` price units, before snapping.
+    fn raw_bucket(&self, span: f64) -> f64 {
+        let by_cover = span * COVER / self.rows as f64;
+        if self.view_px_h > 0.0 {
+            by_cover.max(span / self.view_px_h as f64)
+        } else {
+            by_cover
         }
     }
 
@@ -161,7 +199,7 @@ impl HeatRing {
         if self.bucket <= 0.0 || tick != self.tick {
             return true;
         }
-        let raw = (price_max - price_min) * COVER / self.rows as f64;
+        let raw = self.raw_bucket(price_max - price_min);
         if raw > self.bucket * COARSEN_AT {
             return true;
         }
@@ -191,6 +229,7 @@ impl HeatRing {
         if !(price_min.is_finite() && price_max.is_finite() && price_max > price_min) {
             return;
         }
+        self.view_p = (price_min, price_max);
 
         // Drop columns the history no longer holds (eviction, symbol switch).
         let oldest = slices.first().map_or(u64::MAX, |s| s.timestamp_ms);
@@ -228,7 +267,7 @@ impl HeatRing {
     ) {
         self.tick = tick;
         self.min_qty = min_qty;
-        self.bucket = nice_bucket((price_max - price_min) * COVER / self.rows as f64, tick);
+        self.bucket = nice_bucket(self.raw_bucket(price_max - price_min), tick);
         let center = ((price_min + price_max) * 0.5 / self.bucket).round() * self.bucket;
         self.top = center + (self.rows / 2) as f64 * self.bucket;
         self.meta.clear();
@@ -317,17 +356,60 @@ impl HeatRing {
         }
     }
 
-    /// Re-derive the color scale from a percentile sample of non-empty cells.
-    /// Marks a full recolor only when the scale moved noticeably (or `force`).
+    /// Re-derive the color scale from a percentile sample of the non-empty
+    /// cells that are on screen (falls back to the whole grid if none are).
+    /// The result feeds a geometric moving average; the applied scale (and
+    /// with it a full recolor) only changes when the average has drifted
+    /// past [`RESCALE_TOLERANCE`], or on `force`.
     fn rescale(&mut self, force: bool) {
         self.since_rescan = 0;
-        let total = self.meta.len() * self.rows;
-        let stride = (total / PERCENTILE_SAMPLES).max(1);
-        let mut sample: Vec<f32> = Vec::with_capacity(total.min(PERCENTILE_SAMPLES) + 1);
-        for m in &self.meta {
+        let mut sample = self.sample_cells(true);
+        if sample.is_empty() {
+            sample = self.sample_cells(false);
+        }
+        let Some((reference, ceiling)) = percentiles(&mut sample) else {
+            return;
+        };
+        let applied_unset = self.scale_max <= 0.0;
+        if force || applied_unset || self.ema.1 <= 0.0 {
+            self.ema = (reference, ceiling);
+        } else {
+            let step = |old: f32, new: f32| old * (new / old).powf(SCALE_EMA);
+            self.ema = (step(self.ema.0, reference), step(self.ema.1, ceiling));
+        }
+        let moved =
+            |old: f32, new: f32| old <= 0.0 || ((new - old) / old).abs() > RESCALE_TOLERANCE;
+        if force || moved(self.scale_max, self.ema.1) || moved(self.scale_ref, self.ema.0) {
+            self.scale_ref = self.ema.0;
+            self.scale_max = self.ema.1.max(self.ema.0);
+            self.full_dirty = true;
+        }
+    }
+
+    /// Strided absolute quantities of non-empty cells, at most about
+    /// [`PERCENTILE_SAMPLES`]. `visible` restricts to the on-screen window.
+    fn sample_cells(&self, visible: bool) -> Vec<f32> {
+        let (r0, r1) = if visible {
+            let hi = self.row_edge(self.view_p.1).floor().max(0.0) as usize;
+            let lo = (self.row_edge(self.view_p.0).ceil().max(0.0) as usize).min(self.rows);
+            (hi.min(self.rows), lo)
+        } else {
+            (0, self.rows)
+        };
+        if r1 <= r0 {
+            return Vec::new();
+        }
+        let t0 = self.view_t.0 - DEPTH_COLUMN_MS;
+        let t1 = self.view_t.1;
+        let on_screen = |m: &&ColMeta| !visible || (m.ts as f64 >= t0 && m.ts as f64 <= t1);
+        let cols = self.meta.iter().filter(on_screen).count();
+        let stride = (cols * (r1 - r0) / PERCENTILE_SAMPLES).max(1);
+        let mut sample: Vec<f32> =
+            Vec::with_capacity((cols * (r1 - r0)).min(PERCENTILE_SAMPLES) + 1);
+        for m in self.meta.iter().filter(on_screen) {
             let col = &self.cells[m.slot * self.rows..(m.slot + 1) * self.rows];
-            let mut i = (m.slot * 7) % stride;
-            while i < col.len() {
+            let mut i = r0 + (m.slot * 7) % stride;
+            while i < r1 {
                 let c = col[i].abs();
                 if c > 0.0 {
                     sample.push(c);
@@ -335,16 +417,7 @@ impl HeatRing {
                 i += stride;
             }
         }
-        let Some((reference, ceiling)) = percentiles(&mut sample) else {
-            return;
-        };
-        let moved =
-            |old: f32, new: f32| old <= 0.0 || ((new - old) / old).abs() > RESCALE_TOLERANCE;
-        if force || moved(self.scale_max, ceiling) || moved(self.scale_ref, reference) {
-            self.scale_max = ceiling;
-            self.scale_ref = reference;
-            self.full_dirty = true;
-        }
+        sample
     }
 
     /// Contrast control: `gamma < 1` lifts faint liquidity, `> 1` keeps only the big levels bright.
@@ -372,11 +445,7 @@ impl HeatRing {
             t.powf(self.gamma)
         };
         let i = (t * (LUT_N - 1) as f32) as usize;
-        if cell > 0.0 {
-            self.lut_bid[i]
-        } else {
-            self.lut_ask[i]
-        }
+        self.lut[i]
     }
 
     fn inv_log_max(&self) -> f32 {
@@ -392,14 +461,9 @@ impl HeatRing {
         t.powf(self.gamma)
     }
 
-    /// Color of `t` (0..1) on the bid or ask ramp.
-    pub fn ramp_color(&self, t: f32, is_bid: bool) -> Color32 {
-        let i = (t.clamp(0.0, 1.0) * (LUT_N - 1) as f32) as usize;
-        if is_bid {
-            self.lut_bid[i]
-        } else {
-            self.lut_ask[i]
-        }
+    /// Color of `t` (0..1) on the liquidity ramp.
+    pub fn ramp_color(&self, t: f32) -> Color32 {
+        self.lut[(t.clamp(0.0, 1.0) * (LUT_N - 1) as f32) as usize]
     }
 
     #[cfg(test)]
@@ -423,10 +487,10 @@ impl HeatRing {
             }
             let image = ColorImage::new([self.cols, self.rows], pixels);
             match self.texture.as_mut() {
-                Some(t) => t.set(image, TextureOptions::NEAREST),
+                Some(t) => t.set(image, TextureOptions::LINEAR),
                 None => {
                     self.texture =
-                        Some(ctx.load_texture("heatmap_ring", image, TextureOptions::NEAREST))
+                        Some(ctx.load_texture("heatmap_ring", image, TextureOptions::LINEAR))
                 }
             }
             self.full_dirty = false;
@@ -447,7 +511,7 @@ impl HeatRing {
                 tex.set_partial(
                     [slot, 0],
                     ColorImage::new([1, self.rows], pixels),
-                    TextureOptions::NEAREST,
+                    TextureOptions::LINEAR,
                 );
             }
         }
@@ -596,36 +660,32 @@ pub fn nice_bucket(raw: f64, tick: f64) -> f64 {
     tick * step * p
 }
 
-/// Bid: dark → green → cyan → lime → white. Ask: dark → red → magenta → amber → white.
-fn ramp(t: f32, is_bid: bool) -> Color32 {
-    let stops: [(f32, [u8; 3]); 5] = if is_bid {
-        [
-            (0.0, [5, 10, 5]),
-            (0.2, [0, 60, 30]),
-            (0.5, [0, 180, 120]),
-            (0.8, [180, 230, 80]),
-            (1.0, [255, 255, 220]),
-        ]
-    } else {
-        [
-            (0.0, [10, 5, 5]),
-            (0.2, [60, 0, 20]),
-            (0.5, [180, 30, 60]),
-            (0.8, [230, 160, 50]),
-            (1.0, [255, 255, 220]),
-        ]
-    };
+/// One side-neutral liquidity ramp: navy just above the background, blue,
+/// cyan, green, yellow, white. Luminance rises monotonically, so brightness
+/// alone says "how much", and blue-to-yellow stays legible for the common
+/// red/green colour-vision deficiencies. Green and red stay free for trades
+/// and the BBO lines; which side a level is on is read from the BBO.
+const RAMP_STOPS: [(f32, [u8; 3]); 6] = [
+    (0.0, [16, 26, 58]),
+    (0.22, [26, 64, 160]),
+    (0.45, [24, 150, 210]),
+    (0.62, [90, 205, 140]),
+    (0.82, [250, 215, 70]),
+    (1.0, [255, 255, 240]),
+];
+
+fn ramp(t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
-    for pair in stops.windows(2) {
+    for pair in RAMP_STOPS.windows(2) {
         let (t0, a) = pair[0];
         let (t1, b) = pair[1];
         if t <= t1 {
             let s = (t - t0) / (t1 - t0);
-            let mix = |i: usize| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * s) as u8;
+            let mix = |i: usize| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * s).round() as u8;
             return Color32::from_rgb(mix(0), mix(1), mix(2));
         }
     }
-    Color32::from_rgb(255, 255, 220)
+    Color32::from_rgb(255, 255, 240)
 }
 
 #[cfg(test)]

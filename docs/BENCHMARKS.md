@@ -26,6 +26,19 @@ The old renderer rebuilt one full CPU image every time a column arrived and on e
 | Full recolour (colour scale moved >15%) | n/a | 1.47 ms | At most once every 16 columns, usually far less |
 | Empty egui frame (baseline) | 0.001 ms | 0.001 ms | |
 
+Readability pass (pixel-sized buckets, linear filtering, one navy-to-white ramp, visible-window colour scale, on-chart legend), measured back to back with the previous commit on the same machine (medians, `--test-threads=1`, run twice; the machine was busy, so absolute numbers drift by about 10% between runs):
+
+| Operation | Before | After |
+|---|---:|---:|
+| New depth column | 0.011 ms | 0.011 ms |
+| Zoom/pan frame | 0.008 ms | 0.007-0.009 ms |
+| Regrid | 1.27-1.37 ms | 1.27-1.42 ms |
+| Full recolour | 1.66-1.69 ms | 1.58-1.61 ms |
+| Whole UI frame (`frame_bench`, mean) | 0.456-0.479 ms | 0.456-0.499 ms |
+| Heatmap pane vertices | 27,700 | 27,150 |
+
+The colour scale now samples only the visible window (fewer cells than the whole grid) and moves through a smoothed average, so a recolour is rarer than before.
+
 The old renderer spent ~7 ms per update, so it could not zoom at 60 fps on a busy book. The new one spends about 0.2% of a 16.7 ms frame on the heatmap during a zoom.
 
 ## 2. Whole app, live
