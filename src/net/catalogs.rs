@@ -31,11 +31,7 @@ pub struct CatalogRow {
 }
 
 fn num(s: &str) -> f64 {
-    s.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0)
+    super::num(s).unwrap_or(0.0)
 }
 
 const SPOT_QUOTES: [&str; 3] = ["USDT", "USDC", "FDUSD"];

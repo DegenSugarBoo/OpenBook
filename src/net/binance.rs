@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::depth_sync::SeqRule;
+use super::num;
 use crate::market::{Instrument, InstrumentKind, MarketId, Venue};
 use crate::models::{MarkInfo, Trade, WsDepthUpdate};
 
@@ -195,10 +196,6 @@ struct MarkPriceMsg<'a> {
     funding_rate: Cow<'a, str>,
     #[serde(rename = "T", default)]
     next_funding_ms: u64,
-}
-
-fn num(s: &str) -> Option<f64> {
-    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 fn positive(s: &str) -> Option<f64> {

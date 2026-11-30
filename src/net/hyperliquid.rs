@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use ordered_float::OrderedFloat;
 use serde::Deserialize;
 
+use super::num;
+
 use crate::market::{FeedEvent, Instrument, InstrumentKind, Level, MarketId, Venue};
 use crate::models::{ConnState, MarkInfo, Trade};
 
@@ -54,10 +56,6 @@ pub fn meta_request(dex: Option<&str>) -> String {
 }
 
 pub const PERP_DEXS_REQUEST: &str = r#"{"type":"perpDexs"}"#;
-
-fn num(s: &str) -> Option<f64> {
-    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
-}
 
 /// Price tick at `price`: five significant figures, capped by the
 /// `6 - szDecimals` decimal limit.
@@ -104,15 +102,19 @@ pub struct AssetCtx {
     pub open_interest: Option<String>,
 }
 
+fn opt_num(s: &Option<String>) -> Option<f64> {
+    s.as_deref().and_then(num)
+}
+
 impl AssetCtx {
     pub fn mark(&self) -> Option<f64> {
-        self.mark.as_deref().and_then(num)
+        opt_num(&self.mark)
     }
     pub fn prev_day(&self) -> Option<f64> {
-        self.prev_day.as_deref().and_then(num)
+        opt_num(&self.prev_day)
     }
     pub fn day_volume(&self) -> Option<f64> {
-        self.day_volume.as_deref().and_then(num)
+        opt_num(&self.day_volume)
     }
 }
 
@@ -283,6 +285,7 @@ const HOUR_MS: u64 = 3_600_000;
 type Side = HashMap<OrderedFloat<f64>, f64>;
 
 /// Sizes are already base units, so no instrument conversion is needed.
+#[derive(Default)]
 pub struct HlBook {
     bids: Side,
     asks: Side,
@@ -295,14 +298,7 @@ pub struct HlBook {
 
 impl HlBook {
     pub fn new() -> Self {
-        Self {
-            bids: Side::new(),
-            asks: Side::new(),
-            live: false,
-            last_ts: 0,
-            last_oi_ms: 0,
-            last_bbo: None,
-        }
+        Self::default()
     }
 
     pub fn is_live(&self) -> bool {
@@ -360,6 +356,15 @@ impl HlBook {
     }
 
     pub fn on_event(&mut self, ev: HlEvent, out: &mut Vec<FeedEvent>) {
+        fn push_delta(out: &mut Vec<FeedEvent>, event_ms: u64, bids: Vec<Level>, asks: Vec<Level>) {
+            if !bids.is_empty() || !asks.is_empty() {
+                out.push(FeedEvent::BookDelta {
+                    event_ms,
+                    bids,
+                    asks,
+                });
+            }
+        }
         match ev {
             HlEvent::Bbo { ts_ms, bid, ask } => {
                 if !self.live || ts_ms < self.last_ts {
@@ -371,13 +376,7 @@ impl HlBook {
                 }
                 self.last_bbo = Some((ts_ms, bid, ask));
                 let (bids, asks) = self.apply_bbo(bid, ask);
-                if !bids.is_empty() || !asks.is_empty() {
-                    out.push(FeedEvent::BookDelta {
-                        event_ms: ts_ms,
-                        bids,
-                        asks,
-                    });
-                }
+                push_delta(out, ts_ms, bids, asks);
             }
             HlEvent::Book { ts_ms, bids, asks } => {
                 // Equal times are the same book (socket and poll overlap).
@@ -403,18 +402,12 @@ impl HlBook {
                         asks.extend(aa);
                     }
                 }
-                if !bids.is_empty() || !asks.is_empty() {
-                    out.push(FeedEvent::BookDelta {
-                        event_ms: ts_ms,
-                        bids,
-                        asks,
-                    });
-                }
+                push_delta(out, ts_ms, bids, asks);
             }
             HlEvent::Trades(trades) => out.extend(trades.into_iter().map(FeedEvent::Trade)),
             HlEvent::Ctx(c) => {
-                let n = |s: &Option<String>| s.as_deref().and_then(num);
-                let Some(mark) = n(&c.mark) else { return };
+                let n = opt_num;
+                let Some(mark) = c.mark() else { return };
                 let ts = self.last_ts;
                 out.push(FeedEvent::Mark(MarkInfo {
                     mark_price: mark,

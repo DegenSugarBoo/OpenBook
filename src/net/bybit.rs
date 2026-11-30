@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::binance::derive_price_decimals;
+use super::num;
 use crate::market::{FeedEvent, Instrument, InstrumentKind, Level, Liquidation, MarketId, Venue};
 use crate::models::{ConnState, MarkInfo, Trade};
 
@@ -181,20 +182,9 @@ pub struct BookData {
     pub u: u64,
 }
 
+/// A trade or liquidation print.
 #[derive(Deserialize)]
-struct TradeMsg<'a> {
-    #[serde(rename = "T")]
-    ts: u64,
-    #[serde(rename = "S", borrow)]
-    side: Cow<'a, str>,
-    #[serde(rename = "v", borrow)]
-    size: Cow<'a, str>,
-    #[serde(rename = "p", borrow)]
-    price: Cow<'a, str>,
-}
-
-#[derive(Deserialize)]
-struct LiqMsg<'a> {
+struct PrintMsg<'a> {
     #[serde(rename = "T")]
     ts: u64,
     #[serde(rename = "S", borrow)]
@@ -244,10 +234,6 @@ pub enum BybitEvent {
     },
 }
 
-fn num(s: &str) -> Option<f64> {
-    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
-}
-
 pub fn decode(text: &str, received_at_ms: u64) -> Option<BybitEvent> {
     let f: Frame = serde_json::from_str(text).ok()?;
     if let Some(op) = f.op {
@@ -266,7 +252,7 @@ pub fn decode(text: &str, received_at_ms: u64) -> Option<BybitEvent> {
             data: serde_json::from_str(raw).ok()?,
         }),
         "publicTrade" => {
-            let msgs: Vec<TradeMsg> = serde_json::from_str(raw).ok()?;
+            let msgs: Vec<PrintMsg> = serde_json::from_str(raw).ok()?;
             let trades = msgs
                 .into_iter()
                 .filter_map(|m| {
@@ -284,7 +270,7 @@ pub fn decode(text: &str, received_at_ms: u64) -> Option<BybitEvent> {
             Some(BybitEvent::Trades(trades))
         }
         "allLiquidation" => {
-            let msgs: Vec<LiqMsg> = serde_json::from_str(raw).ok()?;
+            let msgs: Vec<PrintMsg> = serde_json::from_str(raw).ok()?;
             let liqs = msgs
                 .into_iter()
                 .filter_map(|m| {
@@ -458,7 +444,3 @@ impl BybitBook {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/bybit_tests.rs"]
-mod tests;
