@@ -58,15 +58,27 @@ pub(super) struct LadderView {
     last_trade: Option<(f64, bool)>,
 }
 
+/// Dev aid: grouping index from `OPENBOOK_DEMO_STEPS`, else
+/// `OPENBOOK_LADDER_GROUP` (ticks per row, e.g. 5).
+fn group_env() -> Option<usize> {
+    let g = super::frame_probe::demo_step()
+        .map(|(_, g)| g)
+        .or_else(|| std::env::var("OPENBOOK_LADDER_GROUP").ok()?.parse().ok())?;
+    GROUPS.iter().position(|&x| x == g)
+}
+
 impl LadderView {
+    fn set_group(&mut self, i: usize) {
+        self.group_idx = i;
+        self.bars.clear();
+        self.prev_qty.clear();
+        self.flashes.clear();
+        self.last_epoch = u64::MAX;
+    }
+
     pub fn new() -> Self {
         Self {
-            // Dev aid: `OPENBOOK_LADDER_GROUP=5` starts on that grouping.
-            group_idx: std::env::var("OPENBOOK_LADDER_GROUP")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok())
-                .and_then(|g| GROUPS.iter().position(|&x| x == g))
-                .unwrap_or(0),
+            group_idx: group_env().unwrap_or(0),
             show_cumulative: true,
             last_frame: None,
             last_epoch: u64::MAX,
@@ -88,6 +100,9 @@ impl LadderView {
 
     /// Draws the ladder. Returns true while an animation is in flight.
     pub fn show(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) -> bool {
+        if let Some(g) = group_env().filter(|g| *g != self.group_idx) {
+            self.set_group(g);
+        }
         let now = Instant::now();
         let dt = self
             .last_frame
@@ -409,11 +424,7 @@ impl LadderView {
                     .on_hover_text(format!("{g} tick(s) per row"))
                     .clicked()
                 {
-                    self.group_idx = i;
-                    self.bars.clear();
-                    self.prev_qty.clear();
-                    self.flashes.clear();
-                    self.last_epoch = u64::MAX;
+                    self.set_group(i);
                 }
             }
             ui.separator();

@@ -188,6 +188,7 @@ pub struct OrderBookApp {
     // Heatmap state
     last_interaction_time: Instant,
     started: Instant,
+    demo_switched: bool,
     /// Repaint-on-data hook handed to the network tasks.
     on_data: Option<crate::net::OnData>,
 }
@@ -393,12 +394,36 @@ impl OrderBookApp {
             frame_probe: frame_probe::FrameProbe::from_env(),
             last_interaction_time: Instant::now(),
             started: Instant::now(),
+            demo_switched: false,
             on_data: None,
         }
     }
 
     /// Opens `id` as the primary market (restarting it if it already is),
     /// using the catalog's spelling of the symbol.
+    /// Dev aid: plays `OPENBOOK_DEMO_SWITCH` (see `frame_probe::demo_switch`).
+    fn demo_switch(&mut self, t: f64) {
+        if self.demo_switched {
+            return;
+        }
+        let Some((query, market)) = frame_probe::demo_switch(t) else {
+            return;
+        };
+        if !self.picker.open {
+            self.picker.open_fresh();
+        }
+        self.picker.query = query;
+        if let Some(m) = market {
+            self.demo_switched = true;
+            if let Some(id) = crate::markets::Markets::from_env_list(&m)
+                .into_iter()
+                .next()
+            {
+                self.open_market(id);
+            }
+        }
+    }
+
     fn open_market(&mut self, id: MarketId) {
         let typed = id.symbol.trim();
         let typed = if typed.is_empty() {
@@ -647,7 +672,6 @@ impl eframe::App for OrderBookApp {
         }
         let ctx = &root_ui.ctx().clone();
         frame_probe::snapshot_tick(ctx, self.started);
-        frame_probe::record_tick(ctx, self.started);
 
         let repaint_ms =
             if self.last_interaction_time.elapsed() < Duration::from_millis(INTERACTION_DECAY_MS) {
@@ -662,6 +686,10 @@ impl eframe::App for OrderBookApp {
             return;
         };
         let state = state.clone();
+        frame_probe::record_tick(ctx, self.started, state.metrics.flow[1].trades_per_sec);
+        if let Some(t) = frame_probe::record_elapsed() {
+            self.demo_switch(t);
+        }
 
         self.sync_profile_indices();
         if self.persist_layout_store_on_next_frame {

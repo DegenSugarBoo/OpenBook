@@ -28,6 +28,9 @@ const TIME_PERIOD: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTHY_AFTER: Duration = Duration::from_secs(10);
 const MAX_RESYNCS_PER_MINUTE: usize = 4;
+/// Hyperliquid pushes HIP-3 (`xyz:`) books only every few seconds, though they
+/// change every block; poll the REST book this often to fill the gaps.
+const HIP3_BOOK_POLL: Duration = Duration::from_millis(500);
 
 fn set_conn(shared: &Mutex<SharedState>, conn: ConnState, msg: impl Into<String>) {
     lock(shared).apply(FeedEvent::Status(conn, msg.into()));
@@ -333,6 +336,24 @@ async fn run_connection(
     housekeeping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut time_iv = interval_at(now + TIME_PERIOD, TIME_PERIOD);
     let (time_tx, mut time_rx) = tokio::sync::mpsc::channel::<FeedEvent>(1);
+    let (poll_tx, mut poll_rx) = tokio::sync::mpsc::channel::<String>(2);
+    let poller = (venue == Venue::Hyperliquid && hyperliquid::dex_of(upper).is_some()).then(|| {
+        let body = serde_json::json!({ "type": "l2Book", "coin": upper }).to_string();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(HIP3_BOOK_POLL);
+            iv.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                iv.tick().await;
+                if let Ok(data) = post_text(hyperliquid::INFO_URL, body.clone()).await {
+                    // Same shape as the socket's `l2Book` data.
+                    let frame = format!(r#"{{"channel":"l2Book","data":{data}}}"#);
+                    if poll_tx.send(frame).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+    });
 
     let end = loop {
         tokio::select! {
@@ -363,6 +384,13 @@ async fn run_connection(
                 });
             }
             Some(ev) = time_rx.recv() => out.push(ev),
+            // Stale polls (older than the last book) are dropped by `HlBook`.
+            Some(frame) = poll_rx.recv() => {
+                if matches!(book.on_text(&frame, &mut out), Outcome::Snapshot) {
+                    snapshot_deadline = None;
+                    first_live.get_or_insert_with(Instant::now);
+                }
+            }
             msg = ws.next() => match msg {
                 Some(Ok(Message::Text(text))) => {
                     last_frame = Instant::now();
@@ -414,6 +442,9 @@ async fn run_connection(
             }
         }
     };
+    if let Some(p) = poller {
+        p.abort();
+    }
     if matches!(end, End::Shutdown) {
         set_conn(shared, ConnState::Stopped, "Stopped");
     }

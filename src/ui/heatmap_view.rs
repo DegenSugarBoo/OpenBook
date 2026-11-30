@@ -107,8 +107,8 @@ impl HeatmapView {
             last_now: 0.0,
             last_frame: None,
             // Dev aid: `OPENBOOK_MIN_SIZE=10` starts with that filter.
-            min_qty: min_size_env().unwrap_or(0.0),
-            min_qty_input: min_size_env().map_or("0".into(), |v| format!("{v}")),
+            min_qty: 0.0,
+            min_qty_input: "0".into(),
             contrast: 1.0,
             show_bubbles: true,
             show_profile: true,
@@ -245,6 +245,10 @@ impl HeatmapView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) -> HeatmapFrame {
+        if let Some(m) = min_size_env().filter(|m| *m != self.min_qty) {
+            self.min_qty = m;
+            self.min_qty_input = format!("{m}");
+        }
         let frame_now = Instant::now();
         let dt = self
             .last_frame
@@ -1433,6 +1437,9 @@ fn unix_ms() -> f64 {
 #[path = "../../tests/unit/heatmap_view_tests.rs"]
 mod tests;
 
+/// Dev aid: the min size from `OPENBOOK_DEMO_STEPS`, else `OPENBOOK_MIN_SIZE`.
 fn min_size_env() -> Option<f64> {
-    std::env::var("OPENBOOK_MIN_SIZE").ok()?.parse().ok()
+    super::frame_probe::demo_step()
+        .map(|(m, _)| m)
+        .or_else(|| std::env::var("OPENBOOK_MIN_SIZE").ok()?.parse().ok())
 }
