@@ -1,6 +1,7 @@
 //! Network layer: Binance USD-M futures market data.
 //!
-//! * `binance`    URLs and wire decoding (typed, single pass)
+//! * `binance`    URLs, wire decoding (typed, single pass) and instruments
+//! * `binance_book` USD-M book rules over decoded frames, no I/O
 //! * `depth_sync` pure snapshot/diff state machine
 //! * `http`       shared `reqwest::Client` and REST calls
 //! * `session`    per-symbol task: connect, sync, run, reconnect with backoff
@@ -9,6 +10,7 @@
 //! All sessions run as tasks on one process-wide tokio runtime.
 
 pub mod binance;
+pub mod binance_book;
 pub mod depth_sync;
 pub mod http;
 pub mod session;

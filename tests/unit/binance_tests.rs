@@ -12,7 +12,6 @@ fn depth_frame_routes_to_depth_update() {
     match decode_market_frame(DEPTH_FRAME, 0) {
         Some(MarketEvent::Depth(u)) => {
             assert_eq!(u.event_time, 1591270260907);
-            assert_eq!(u.transaction_time, 1591270260891);
             assert_eq!(u.first_update_id, 157);
             assert_eq!(u.final_update_id, 160);
             assert_eq!(u.prev_final_update_id, 149);
@@ -200,7 +199,13 @@ fn invalid_tick_size_is_rejected() {
 fn tick_size_from_exchange_info() {
     let raw = r#"{"symbols":[{"symbol":"BTCUSDT","filters":[{"filterType":"LOT_SIZE","stepSize":"0.001"},{"filterType":"PRICE_FILTER","tickSize":"0.10"}]},{"symbol":"ETHUSDT","filters":[]}]}"#;
     let info: crate::models::ExchangeInfoResponse = serde_json::from_str(raw).unwrap();
-    assert_eq!(tick_for_symbol(&info, "BTCUSDT"), Some((0.1, 1)));
-    assert_eq!(tick_for_symbol(&info, "ETHUSDT"), None);
-    assert_eq!(tick_for_symbol(&info, "XRPUSDT"), None);
+    let btc = usdm_instrument(&info, "BTCUSDT").unwrap();
+    assert_eq!((btc.tick_size, btc.price_decimals), (0.1, 1));
+    assert_eq!(btc.lot_size, 0.001);
+    assert_eq!(btc.quote, "USDT");
+    assert_eq!(btc.id.to_string(), "BN-F BTCUSDT");
+    // Listed but no PRICE_FILTER: defaults.
+    let eth = usdm_instrument(&info, "ETHUSDT").unwrap();
+    assert_eq!(eth.tick_size, DEFAULT_TICK_SIZE);
+    assert!(usdm_instrument(&info, "XRPUSDT").is_none());
 }

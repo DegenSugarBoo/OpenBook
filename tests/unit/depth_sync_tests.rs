@@ -6,10 +6,7 @@ fn ev(first: u64, last: u64, prev: u64) -> DepthIds {
 
 fn upd(first: u64, last: u64, prev: u64) -> WsDepthUpdate {
     WsDepthUpdate {
-        event_type: "depthUpdate".into(),
         event_time: 0,
-        transaction_time: 0,
-        symbol: "BTCUSDT".into(),
         first_update_id: first,
         final_update_id: last,
         prev_final_update_id: prev,

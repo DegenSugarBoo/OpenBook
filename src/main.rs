@@ -1,4 +1,5 @@
 mod heatmap_ring;
+mod market;
 mod metrics;
 mod micro;
 mod models;

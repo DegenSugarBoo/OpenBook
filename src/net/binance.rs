@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::market::{Instrument, InstrumentKind, MarketId, Venue};
 use crate::models::{MarkInfo, Trade, WsDepthUpdate};
 
 /// Depth streams are served from `/public`.
@@ -65,15 +66,7 @@ struct Envelope<'a> {
     data: &'a RawValue,
 }
 
-/// Forced liquidation order (`<symbol>@forceOrder`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Liquidation {
-    pub ts_ms: u64,
-    /// Order side is SELL (a long was liquidated).
-    pub side_is_sell: bool,
-    pub price: f64,
-    pub qty: f64,
-}
+pub use crate::market::Liquidation;
 
 /// One decoded market-socket / depth-socket frame.
 #[derive(Debug)]
@@ -320,20 +313,45 @@ pub fn parse_tick_size_and_decimals(tick_size_raw: &str) -> Option<(f64, usize)>
     Some((tick_size, derive_price_decimals(tick_size_raw)))
 }
 
-/// PRICE_FILTER tick size and display decimals for `symbol_upper`.
-pub fn tick_for_symbol(
+fn filter_str<'a>(
+    sym: &'a crate::models::ExchangeSymbolInfo,
+    kind: &str,
+    key: &str,
+) -> Option<&'a str> {
+    sym.filters.iter().find_map(|f| {
+        (f.get("filterType").and_then(|v| v.as_str()) == Some(kind))
+            .then(|| f.get(key).and_then(|v| v.as_str()))
+            .flatten()
+    })
+}
+
+/// The USD-M instrument for `symbol_upper`, if listed. Sizes are base units
+/// (one contract is one unit of the base asset).
+pub fn usdm_instrument(
     info: &crate::models::ExchangeInfoResponse,
     symbol_upper: &str,
-) -> Option<(f64, usize)> {
+) -> Option<Instrument> {
     let sym = info.symbols.iter().find(|s| s.symbol == symbol_upper)?;
-    sym.filters.iter().find_map(|filter| {
-        if filter.get("filterType").and_then(|v| v.as_str()) != Some("PRICE_FILTER") {
-            return None;
-        }
-        filter
-            .get("tickSize")
-            .and_then(|v| v.as_str())
-            .and_then(parse_tick_size_and_decimals)
+    let (tick_size, price_decimals) = filter_str(sym, "PRICE_FILTER", "tickSize")
+        .and_then(parse_tick_size_and_decimals)
+        .unwrap_or((DEFAULT_TICK_SIZE, DEFAULT_PRICE_DECIMALS));
+    let lot_size = filter_str(sym, "LOT_SIZE", "stepSize")
+        .and_then(num)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(0.0);
+    Some(Instrument {
+        id: MarketId::new(Venue::BinanceUsdm, symbol_upper),
+        base: sym.base_asset.clone(),
+        quote: if sym.quote_asset.is_empty() {
+            "USDT".to_string()
+        } else {
+            sym.quote_asset.clone()
+        },
+        kind: InstrumentKind::LinearPerp,
+        tick_size,
+        price_decimals,
+        lot_size,
+        contract_size: 1.0,
     })
 }
 

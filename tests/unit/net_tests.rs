@@ -1,5 +1,5 @@
 use super::*;
-use crate::models::{ConnState, OiInfo, WsDepthUpdate};
+use crate::models::{ConnState, OiInfo};
 use std::sync::atomic::AtomicUsize;
 
 #[test]
@@ -106,20 +106,6 @@ async fn shutdown_from_legacy_flag() {
         .expect("flag shutdown resolves");
 }
 
-fn make_depth_update(first: u64, last: u64, prev: u64) -> WsDepthUpdate {
-    WsDepthUpdate {
-        event_type: "depthUpdate".to_string(),
-        event_time: 10,
-        transaction_time: 0,
-        symbol: "TESTUSDT".to_string(),
-        first_update_id: first,
-        final_update_id: last,
-        prev_final_update_id: prev,
-        bids: Vec::new(),
-        asks: Vec::new(),
-    }
-}
-
 #[test]
 fn depth_epoch_increments_when_depth_update_applied() {
     let mut state = SharedState::new();
@@ -133,10 +119,7 @@ fn depth_epoch_increments_when_depth_update_applied() {
         .asks
         .insert(ordered_float::OrderedFloat(101.0), 1.0);
 
-    let mut update = make_depth_update(1, 2, 0);
-    update.bids = vec![["100.0".to_string(), "0.0".to_string()]];
-
-    session::apply_depth_update(&mut state, &update);
+    state.apply_book_delta(10, &[(100.0, 0.0)], &[]);
 
     assert_eq!(state.depth_epoch, 1);
 }

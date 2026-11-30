@@ -45,14 +45,8 @@ pub struct ExchangeSymbolInfo {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct WsDepthUpdate {
-    #[serde(rename = "e")]
-    pub event_type: String,
     #[serde(rename = "E")]
     pub event_time: u64,
-    #[serde(rename = "T")]
-    pub transaction_time: u64,
-    #[serde(rename = "s")]
-    pub symbol: String,
     #[serde(rename = "U")]
     pub first_update_id: u64,
     #[serde(rename = "u")]
@@ -69,7 +63,6 @@ pub struct WsDepthUpdate {
 pub struct OrderBook {
     pub bids: BTreeMap<OrderedFloat<f64>, f64>,
     pub asks: BTreeMap<OrderedFloat<f64>, f64>,
-    pub last_update_id: u64,
     pub last_event_time: u64,
     pub clock_offset: i64,
 }
@@ -91,55 +84,42 @@ impl OrderBook {
         Self {
             bids: BTreeMap::new(),
             asks: BTreeMap::new(),
-            last_update_id: 0,
             last_event_time: 0,
             clock_offset: 0,
         }
     }
 
-    pub fn apply_snapshot(&mut self, snapshot: &RestDepthResponse) {
+    /// Replaces the book. Levels with a non-positive size are skipped.
+    pub fn replace(&mut self, bids: &[(f64, f64)], asks: &[(f64, f64)]) {
         self.bids.clear();
         self.asks.clear();
-        for bid in &snapshot.bids {
-            if let (Ok(p), Ok(q)) = (bid[0].parse::<f64>(), bid[1].parse::<f64>()) {
-                if q > 0.0 {
-                    self.bids.insert(OrderedFloat(p), q);
-                }
-            }
-        }
-        for ask in &snapshot.asks {
-            if let (Ok(p), Ok(q)) = (ask[0].parse::<f64>(), ask[1].parse::<f64>()) {
-                if q > 0.0 {
-                    self.asks.insert(OrderedFloat(p), q);
-                }
-            }
-        }
-        self.last_update_id = snapshot.last_update_id;
+        self.apply_levels(bids, asks, self.last_event_time);
     }
 
-    pub fn apply_update(&mut self, update: &WsDepthUpdate) {
-        for bid in &update.bids {
-            if let (Ok(p), Ok(q)) = (bid[0].parse::<f64>(), bid[1].parse::<f64>()) {
-                let key = OrderedFloat(p);
-                if q == 0.0 {
-                    self.bids.remove(&key);
+    /// Applies a delta: a size of 0 removes the level.
+    pub fn apply_levels(&mut self, bids: &[(f64, f64)], asks: &[(f64, f64)], event_time: u64) {
+        fn side(map: &mut BTreeMap<OrderedFloat<f64>, f64>, levels: &[(f64, f64)]) {
+            for &(p, q) in levels {
+                if !p.is_finite() {
+                    continue;
+                }
+                if q > 0.0 {
+                    map.insert(OrderedFloat(p), q);
                 } else {
-                    self.bids.insert(key, q);
+                    map.remove(&OrderedFloat(p));
                 }
             }
         }
-        for ask in &update.asks {
-            if let (Ok(p), Ok(q)) = (ask[0].parse::<f64>(), ask[1].parse::<f64>()) {
-                let key = OrderedFloat(p);
-                if q == 0.0 {
-                    self.asks.remove(&key);
-                } else {
-                    self.asks.insert(key, q);
-                }
-            }
+        side(&mut self.bids, bids);
+        side(&mut self.asks, asks);
+        self.last_event_time = event_time;
+    }
+
+    pub fn mid(&self) -> Option<f64> {
+        match (self.best_bid(), self.best_ask()) {
+            (Some((b, _)), Some((a, _))) => Some((a + b) / 2.0),
+            _ => None,
         }
-        self.last_update_id = update.final_update_id;
-        self.last_event_time = update.event_time;
     }
 
     pub fn best_bid(&self) -> Option<(f64, f64)> {
@@ -471,7 +451,7 @@ impl DepthColumnHistory {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Trade {
     pub timestamp_ms: u64,
     pub received_at_ms: u64,
@@ -648,6 +628,7 @@ pub struct SharedState {
     pub latency_ms: i64,
     pub tick_size: f64,
     pub price_decimals: usize,
+    pub instrument: Option<crate::market::Instrument>,
 }
 
 impl SharedState {
@@ -676,6 +657,7 @@ impl SharedState {
             latency_ms: -1,
             tick_size: 0.1,
             price_decimals: 1,
+            instrument: None,
         }
     }
 }

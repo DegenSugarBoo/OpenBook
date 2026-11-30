@@ -1,10 +1,13 @@
-//! Per-symbol market-data session.
+//! Binance USD-M market-data session: sockets, timers and reconnects.
 //!
 //! One tokio task owns both sockets (depth on `/public`, everything else on
 //! `/market`) and drives them with a single `select!` together with the
 //! shutdown signal, the stale-feed watchdog, the REST snapshot result and the
 //! slow timers (open interest, clock sync, housekeeping). A failed connection
 //! is retried forever with exponential backoff plus jitter.
+//!
+//! Book rules live in [`UsdmBook`]; everything reaches the shared state as
+//! normalized [`FeedEvent`]s through [`SharedState::apply`].
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -16,10 +19,11 @@ use tokio::task::JoinSet;
 use tokio::time::{interval_at, sleep, sleep_until, Instant, MissedTickBehavior};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-use super::binance::{self, MarketEvent, DEFAULT_PRICE_DECIMALS, DEFAULT_TICK_SIZE};
-use super::depth_sync::{DepthSync, SyncAction};
+use super::binance::{self, MarketEvent};
+use super::binance_book::{Step, UsdmBook};
 use super::http::{self, now_ms};
 use super::{backoff_ms, jitter, lock, OnData, Shutdown, Wake};
+use crate::market::{FeedEvent, Instrument};
 use crate::models::*;
 
 /// No depth frame for this long: probe with a ping.
@@ -38,64 +42,23 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTHY_AFTER: Duration = Duration::from_secs(10);
 const MAX_RESYNCS_PER_MINUTE: usize = 4;
 const MAX_SNAPSHOT_FAILURES: u32 = 3;
-const BUFFER_CAP: usize = 20_000;
-
-/// Write a connection transition into the shared state (also keeps the legacy
-/// `connected` / `status_msg` fields in step).
-fn write_conn(st: &mut SharedState, conn: ConnState, msg: String) {
-    st.connected = conn == ConnState::Live;
-    st.status_msg = msg;
-    st.conn = conn;
-    st.conn_epoch = st.conn_epoch.wrapping_add(1);
-}
 
 fn set_conn(shared: &Mutex<SharedState>, conn: ConnState, msg: impl Into<String>) {
-    write_conn(&mut lock(shared), conn, msg.into());
+    lock(shared).apply(FeedEvent::Status(conn, msg.into()));
 }
 
-pub(crate) fn apply_depth_update(state: &mut SharedState, update: &WsDepthUpdate) {
-    let tick_size = state.tick_size;
-    state.order_book.apply_update(update);
-    state
-        .order_book
-        .prune_to_max_levels(ORDER_BOOK_MAX_LEVELS_PER_SIDE);
-    state.depth_epoch = state.depth_epoch.wrapping_add(1);
-    // Metrics hook: post-update book + exchange event time + local receive time.
-    state
-        .metrics
-        .on_depth(&state.order_book, update.event_time, now_ms(), tick_size);
-
-    // Sample one compact heatmap column per DEPTH_COLUMN_INTERVAL_MS.
-    let SharedState {
-        depth_history,
-        order_book,
-        depth_history_epoch,
-        ..
-    } = state;
-    if depth_history.on_book_update(update.event_time, order_book) {
-        *depth_history_epoch = depth_history_epoch.wrapping_add(1);
+fn clock_event((local_before, local_after, server): (i64, i64, i64)) -> FeedEvent {
+    FeedEvent::ClockSample {
+        local_before,
+        local_after,
+        server,
     }
-}
-
-fn book_mid(book: &OrderBook) -> f64 {
-    match (book.bids.keys().next_back(), book.asks.keys().next()) {
-        (Some(b), Some(a)) => (b.0 + a.0) / 2.0,
-        _ => 0.0,
-    }
-}
-
-/// Feed one `/fapi/v1/time` sample into the metrics engine and mirror the
-/// resulting best offset into the order book.
-fn apply_time_sample(shared: &Mutex<SharedState>, sample: (i64, i64, i64)) {
-    let mut st = lock(shared);
-    st.metrics.add_offset_sample(sample.0, sample.1, sample.2);
-    st.order_book.clock_offset = st.metrics.clock_offset().unwrap_or(0);
 }
 
 /// Persistent across reconnects within one session.
 #[derive(Default)]
 struct Aux {
-    tick: Option<(f64, usize)>,
+    instrument: Option<Instrument>,
     last_oi: Option<Instant>,
     last_time: Option<Instant>,
 }
@@ -135,27 +98,32 @@ pub async fn run_session(
         }
 
         // exchangeInfo: once per process; retried here until it succeeds.
-        if aux.tick.is_none() {
+        if aux.instrument.is_none() {
             tokio::select! {
                 _ = shutdown.wait() => break,
                 r = http::exchange_info() => match r {
-                    Ok(info) => {
-                        if info.symbols.iter().all(|s| s.symbol != upper) {
+                    Ok(info) => match binance::usdm_instrument(&info, &upper) {
+                        Some(inst) => {
+                            lock(&shared).apply(FeedEvent::Instrument(inst.clone()));
+                            aux.instrument = Some(inst);
+                        }
+                        None => {
                             set_conn(&shared, ConnState::Stopped, format!("Unknown symbol {upper}"));
                             return;
                         }
-                        aux.tick = Some(
-                            binance::tick_for_symbol(&info, &upper)
-                                .unwrap_or((DEFAULT_TICK_SIZE, DEFAULT_PRICE_DECIMALS)),
-                        );
-                    }
+                    },
                     Err(e) => tracing::warn!("exchangeInfo failed: {e}"),
                 },
             }
         }
 
-        let outcome =
-            run_connection(&symbol, &upper, &shared, &shutdown, &mut wake, &mut aux).await;
+        let Some(instrument) = aux.instrument.clone() else {
+            continue;
+        };
+        let outcome = run_connection(
+            &symbol, &upper, instrument, &shared, &shutdown, &mut wake, &mut aux,
+        )
+        .await;
         match outcome {
             ConnEnd::Shutdown => break,
             ConnEnd::Rotate => {
@@ -200,6 +168,7 @@ fn due_in(last: Option<Instant>, period: Duration) -> Duration {
 async fn run_connection(
     symbol: &str,
     upper: &str,
+    instrument: Instrument,
     shared: &Arc<Mutex<SharedState>>,
     shutdown: &Shutdown,
     wake: &mut Wake,
@@ -218,7 +187,7 @@ async fn run_connection(
             r = http::fetch_time_sample() => match r {
                 Ok(sample) => {
                     aux.last_time = Some(Instant::now());
-                    apply_time_sample(shared, sample);
+                    lock(shared).apply(clock_event(sample));
                 }
                 Err(e) => tracing::warn!("time sync failed: {e}"),
             },
@@ -253,8 +222,8 @@ async fn run_connection(
         shared,
         wake,
         aux,
-        sync: DepthSync::new(),
-        buffer: Vec::new(),
+        book: UsdmBook::new(instrument),
+        out: Vec::new(),
         resyncs: VecDeque::new(),
         snap_failures: 0,
         pending_snapshot: None,
@@ -306,7 +275,8 @@ async fn run_connection(
                     last_depth_frame = Instant::now();
                     pinged = false;
                     if let Some(MarketEvent::Depth(update)) = binance::decode_market_frame(&text, now_ms()) {
-                        if let Err(e) = c.on_depth(update) {
+                        let step = c.book.on_depth(update, &mut c.out);
+                        if let Err(e) = c.after_depth(step == Step::Gap) {
                             break c.failed(&e);
                         }
                     }
@@ -322,7 +292,10 @@ async fn run_connection(
             msg = market_ws.next() => match msg {
                 Some(Ok(Message::Text(text))) => {
                     if let Some(ev) = binance::decode_market_frame(&text, now_ms()) {
-                        c.on_market(ev);
+                        if let Some(ev) = c.book.market_event(ev) {
+                            c.out.push(ev);
+                            c.commit();
+                        }
                     }
                 }
                 Some(Ok(Message::Close(_))) | None => break c.failed("market socket closed"),
@@ -348,7 +321,8 @@ async fn run_connection(
                 }
             } => {
                 tracing::warn!("{upper}: no bridging event within {BRIDGE_TIMEOUT:?}, re-snapshotting");
-                if let Err(e) = c.begin_resync(None) {
+                c.book.reset(None);
+                if let Err(e) = c.begin_resync() {
                     break c.failed(&e);
                 }
             }
@@ -370,9 +344,9 @@ struct Conn<'a> {
     shared: &'a Arc<Mutex<SharedState>>,
     wake: &'a mut Wake,
     aux: &'a mut Aux,
-    sync: DepthSync,
-    /// Raw diffs received while no snapshot is applied.
-    buffer: Vec<WsDepthUpdate>,
+    book: UsdmBook,
+    /// Events produced by `book`, applied under one lock by `commit`.
+    out: Vec<FeedEvent>,
     resyncs: VecDeque<Instant>,
     snap_failures: u32,
     pending_snapshot: Option<oneshot::Receiver<Result<RestDepthResponse, String>>>,
@@ -390,6 +364,23 @@ impl Conn<'_> {
         }
     }
 
+    /// Applies pending events under one lock and wakes the UI if needed.
+    fn commit(&mut self) {
+        if self.out.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        {
+            let mut st = lock(self.shared);
+            for ev in self.out.drain(..) {
+                changed |= st.apply(ev);
+            }
+        }
+        if changed {
+            self.wake.data();
+        }
+    }
+
     fn request_snapshot(&mut self, delay: Duration) {
         let (tx, rx) = oneshot::channel();
         self.pending_snapshot = Some(rx);
@@ -402,12 +393,10 @@ impl Conn<'_> {
         });
     }
 
-    /// Drop sync state, keep recent events, fetch a new snapshot.
-    fn begin_resync(&mut self, trigger: Option<WsDepthUpdate>) -> Result<(), String> {
-        self.sync.reset();
+    /// The book was reset: fetch a new snapshot, within the resync budget.
+    fn begin_resync(&mut self) -> Result<(), String> {
+        self.commit();
         self.bridge_deadline = None;
-        self.buffer.clear();
-        self.buffer.extend(trigger);
         let now = Instant::now();
         self.resyncs
             .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
@@ -420,12 +409,24 @@ impl Conn<'_> {
             Duration::from_secs(1)
         };
         self.resyncs.push_back(now);
-        {
-            let mut st = lock(self.shared);
-            let msg = "Resyncing order book...".to_string();
-            write_conn(&mut st, ConnState::Syncing, msg);
-        }
+        set_conn(self.shared, ConnState::Syncing, "Resyncing order book...");
         self.request_snapshot(delay);
+        Ok(())
+    }
+
+    /// Bookkeeping after the book consumed diffs.
+    fn after_depth(&mut self, gap: bool) -> Result<(), String> {
+        if !self.book.is_bridging() {
+            self.bridge_deadline = None;
+        }
+        if self.book.is_live() {
+            self.first_live.get_or_insert_with(Instant::now);
+        }
+        if gap {
+            tracing::warn!("{}: depth sequence gap, resyncing", self.upper);
+            return self.begin_resync();
+        }
+        self.commit();
         Ok(())
     }
 
@@ -446,128 +447,17 @@ impl Conn<'_> {
             }
         };
         self.snap_failures = 0;
-        let id = snapshot.last_update_id;
-        let (tick_size, price_decimals) = self
-            .aux
-            .tick
-            .unwrap_or((DEFAULT_TICK_SIZE, DEFAULT_PRICE_DECIMALS));
-        {
-            let mut st = lock(self.shared);
-            let offset = st.metrics.clock_offset();
-            st.order_book.apply_snapshot(&snapshot);
-            st.order_book.clock_offset = offset.unwrap_or(0);
-            if offset.is_none() {
-                st.latency_ms = -1;
-            }
-            st.tick_size = tick_size;
-            st.price_decimals = price_decimals;
-            st.depth_epoch = st.depth_epoch.wrapping_add(1);
-            st.depth_history_epoch = st.depth_history_epoch.wrapping_add(1);
-            st.trade_epoch = st.trade_epoch.wrapping_add(1);
-            {
-                // Column timestamps are exchange event times: seed on that clock.
-                let now = (now_ms() as i64 - offset.unwrap_or(0)).max(0) as u64;
-                let SharedState {
-                    depth_history,
-                    order_book,
-                    ..
-                } = &mut *st;
-                depth_history.reset_from_book(order_book, now);
-            }
-            st.metrics.reset();
-            write_conn(&mut st, ConnState::Syncing, "Syncing...".to_string());
-        }
-        self.sync.on_snapshot(id);
         self.bridge_deadline = Some(Instant::now() + BRIDGE_TIMEOUT);
-        // Replay everything buffered meanwhile through the state machine.
-        for update in std::mem::take(&mut self.buffer) {
-            self.on_depth(update)?;
-        }
+        let gap = self.book.on_snapshot(&snapshot, &mut self.out);
+        self.after_depth(gap)?;
         self.wake.data();
         Ok(())
     }
 
-    fn on_depth(&mut self, update: WsDepthUpdate) -> Result<(), String> {
-        match self.sync.on_event(&update) {
-            SyncAction::Buffered => {
-                if self.buffer.len() >= BUFFER_CAP {
-                    self.buffer.drain(..BUFFER_CAP / 2);
-                }
-                self.buffer.push(update);
-            }
-            SyncAction::Skip => {}
-            SyncAction::Gap => {
-                tracing::warn!("{}: depth sequence gap, resyncing", self.upper);
-                self.begin_resync(Some(update))?;
-            }
-            SyncAction::Apply => {
-                let first = self.bridge_deadline.is_some();
-                self.bridge_deadline = None;
-                self.first_live.get_or_insert_with(Instant::now);
-                {
-                    let mut st = lock(self.shared);
-                    let offset = st.metrics.clock_offset();
-                    apply_depth_update(&mut st, &update);
-                    st.latency_ms = offset
-                        .map(|o| (now_ms() as i64 - update.event_time as i64 - o).max(0))
-                        .unwrap_or(-1);
-                    if first {
-                        let msg = if offset.is_some() {
-                            "Live"
-                        } else {
-                            "Live (latency N/A)"
-                        };
-                        write_conn(&mut st, ConnState::Live, msg.to_string());
-                    }
-                }
-                self.wake.data();
-            }
-        }
-        Ok(())
-    }
-
-    fn on_market(&mut self, event: MarketEvent) {
-        match event {
-            MarketEvent::Trade(trade) => {
-                let live = self.sync.is_live();
-                {
-                    let mut st = lock(self.shared);
-                    let SharedState {
-                        trade_history,
-                        trade_epoch,
-                        metrics,
-                        ..
-                    } = &mut *st;
-                    if live {
-                        metrics.on_trade(&trade);
-                    }
-                    trade_history.add_trade(trade);
-                    *trade_epoch = trade_epoch.wrapping_add(1);
-                }
-                self.wake.data();
-            }
-            MarketEvent::Liquidation(l) => {
-                lock(self.shared)
-                    .metrics
-                    .on_liquidation(l.ts_ms, l.side_is_sell, l.price, l.qty);
-            }
-            MarketEvent::Mark(m) => {
-                lock(self.shared).mark = m;
-            }
-            MarketEvent::Depth(_) => {}
-        }
-    }
-
     /// Periodic prune/flush work (replaces the old 5 ms poll loop).
     fn housekeeping(&mut self) {
-        if self.sync.is_live() {
-            let now_ms = now_ms();
-            let mut st = lock(self.shared);
-            if st.trade_history.prune_now(now_ms) > 0 {
-                st.trade_epoch = st.trade_epoch.wrapping_add(1);
-            }
-            st.metrics.tick(now_ms);
-        }
+        self.out.push(FeedEvent::Tick { now_ms: now_ms() });
+        self.commit();
         self.wake.flush();
     }
 
@@ -575,16 +465,16 @@ impl Conn<'_> {
         self.aux.last_oi = Some(Instant::now());
         let shared = Arc::clone(self.shared);
         let upper = self.upper.to_string();
+        let inst = self.book.instrument().clone();
         self.tasks.spawn(async move {
             match http::fetch_open_interest(&upper).await {
                 Ok((qty, ts)) => {
                     let mut st = lock(&shared);
-                    let px = if st.mark.mark_price > 0.0 {
-                        st.mark.mark_price
-                    } else {
-                        book_mid(&st.order_book)
-                    };
-                    st.oi.push(ts, qty, px);
+                    let px = st.mark.mark_price;
+                    st.apply(FeedEvent::OpenInterest {
+                        ts_ms: ts,
+                        base_qty: inst.base_qty(px, qty),
+                    });
                 }
                 Err(e) => tracing::debug!("{upper}: open interest failed: {e}"),
             }
@@ -596,7 +486,9 @@ impl Conn<'_> {
         let shared = Arc::clone(self.shared);
         self.tasks.spawn(async move {
             match http::fetch_time_sample().await {
-                Ok(sample) => apply_time_sample(&shared, sample),
+                Ok(sample) => {
+                    lock(&shared).apply(clock_event(sample));
+                }
                 Err(e) => tracing::debug!("time sync failed: {e}"),
             }
         });
