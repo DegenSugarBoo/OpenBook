@@ -48,10 +48,20 @@ The app ran for 200 s after a 15 s warm-up, with RSS and %CPU sampled every 2 s.
 ```
 OPENBOOK_FRAME_STATS=1 cargo run --release
 # prints one line every 10 s:
-# frame-stats fps=60.0 cpu_ms p50=… p95=… p99=… max=… interval_ms p50=… p99=… max=… frames=…
+# frame-stats fps=60.0 ui_ms p50=… p95=… p99=… max=… egui_cpu_ms p50=… … interval_ms p50=… p99=… max=… frames=… stalls=…
 ```
 
-`cpu_ms` is eframe's own measure of each frame: UI code, layout, tessellation and the paint call. It does not include time the GPU spends drawing. `interval_ms` is the time between frames, so a dropped frame shows up as an interval of about 33 ms.
+`ui_ms` is OpenBook's own frame code (every pane's layout and painting), timed by the app. `egui_cpu_ms` is eframe's measure of each frame: that plus tessellation and the paint call. On macOS the paint call blocks for the next swapchain image, so `egui_cpu_ms` includes waiting for vsync and overstates the work. `interval_ms` is the time between frames; `stalls` counts frames that took over 1.5× the typical interval (a missed vsync).
+
+Measured with the corrected probe (Apple M4, 1600×1000 window, after 40 s):
+
+| | `ui_ms` p50 | p95 | p99 | `egui_cpu_ms` p50 | stalls |
+|---|---:|---:|---:|---:|---:|
+| Binance BTCUSDT | **1.0 ms** | 1.4 ms | 1.8 ms | 2.3 ms | 0 |
+| Binance BTCUSDT, busier minute (idle machine) | **1.3 ms** | 2.2 ms | 2.6 ms | 2.7 ms | 0 |
+| Combined BTC (3 venues) | **1.3 ms** | 1.9 ms | 2.9 ms | 2.6 ms | 0 |
+
+The figures below were taken with the older probe, whose `cpu_ms` is today's `egui_cpu_ms`.
 
 ### Frame time, once the 3-minute history window is full
 

@@ -28,20 +28,29 @@ const TIME_PERIOD: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTHY_AFTER: Duration = Duration::from_secs(10);
 const MAX_RESYNCS_PER_MINUTE: usize = 4;
-/// Hyperliquid pushes HIP-3 (`xyz:`) books only every few seconds, though they
-/// change every block; poll the REST book this often to fill the gaps.
-const HIP3_BOOK_POLL: Duration = Duration::from_millis(500);
+/// Hyperliquid's `l2Book` socket channel pushes only every ~11 s (main dex and
+/// HIP-3 alike), so depth comes from polling the REST book; `bbo` keeps the
+/// top fresh in between. Fastest poll per market:
+const HL_BOOK_POLL_MIN: Duration = Duration::from_millis(500);
+/// Poll spacing per open HL market, so all of them together stay near
+/// 5 requests/s: 600 of Hyperliquid's 1200 weight/min per IP (`l2Book` = 2).
+const HL_BOOK_POLL_PER_MARKET: Duration = Duration::from_millis(200);
+const HL_BOOK_POLL_MAX_BACKOFF: Duration = Duration::from_secs(15);
+/// Open HL book pollers, for the shared rate budget.
+static HL_POLLERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Interval for one HL book poller when `active` are running.
+pub(super) fn hl_poll_interval(active: usize) -> Duration {
+    HL_BOOK_POLL_MIN.max(HL_BOOK_POLL_PER_MARKET * active.max(1) as u32)
+}
 
 fn set_conn(shared: &Mutex<SharedState>, conn: ConnState, msg: impl Into<String>) {
     lock(shared).apply(FeedEvent::Status(conn, msg.into()));
 }
 
 async fn fetch_text(url: &str) -> Result<String, String> {
-    http::client()
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
+    http::send(|c| c.get(url))
+        .await?
         .error_for_status()
         .map_err(|e| e.to_string())?
         .text()
@@ -50,18 +59,17 @@ async fn fetch_text(url: &str) -> Result<String, String> {
 }
 
 async fn post_text(url: &str, body: String) -> Result<String, String> {
-    http::client()
-        .post(url)
-        .header("content-type", "application/json")
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
-        .map_err(|e| e.to_string())
+    http::send(|c| {
+        c.post(url)
+            .header("content-type", "application/json")
+            .body(body.clone())
+    })
+    .await?
+    .error_for_status()
+    .map_err(|e| e.to_string())?
+    .text()
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Looks the instrument up; `Ok(None)` means the venue does not list it.
@@ -337,18 +345,37 @@ async fn run_connection(
     let mut time_iv = interval_at(now + TIME_PERIOD, TIME_PERIOD);
     let (time_tx, mut time_rx) = tokio::sync::mpsc::channel::<FeedEvent>(1);
     let (poll_tx, mut poll_rx) = tokio::sync::mpsc::channel::<String>(2);
-    let poller = (venue == Venue::Hyperliquid && hyperliquid::dex_of(upper).is_some()).then(|| {
+    let poller = (venue == Venue::Hyperliquid).then(|| {
         let body = serde_json::json!({ "type": "l2Book", "coin": upper }).to_string();
         tokio::spawn(async move {
-            let mut iv = tokio::time::interval(HIP3_BOOK_POLL);
-            iv.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            use std::sync::atomic::Ordering;
+            struct Slot;
+            impl Drop for Slot {
+                fn drop(&mut self) {
+                    HL_POLLERS.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            HL_POLLERS.fetch_add(1, Ordering::Relaxed);
+            let _slot = Slot;
+            let mut backoff = Duration::ZERO;
             loop {
-                iv.tick().await;
-                if let Ok(data) = post_text(hyperliquid::INFO_URL, body.clone()).await {
-                    // Same shape as the socket's `l2Book` data.
-                    let frame = format!(r#"{{"channel":"l2Book","data":{data}}}"#);
-                    if poll_tx.send(frame).await.is_err() {
-                        return;
+                let wait = hl_poll_interval(HL_POLLERS.load(Ordering::Relaxed)).max(backoff);
+                sleep(wait).await;
+                match post_text(hyperliquid::INFO_URL, body.clone()).await {
+                    Ok(data) => {
+                        backoff = Duration::ZERO;
+                        // Same shape as the socket's `l2Book` data.
+                        let frame = format!(r#"{{"channel":"l2Book","data":{data}}}"#);
+                        if poll_tx.send(frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        // 429s and outages: back off, doubling, capped.
+                        backoff = (backoff * 2)
+                            .max(Duration::from_secs(1))
+                            .min(HL_BOOK_POLL_MAX_BACKOFF);
+                        tracing::debug!("HL book poll failed ({e}); next in {backoff:?}");
                     }
                 }
             }

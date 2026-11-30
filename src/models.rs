@@ -653,6 +653,11 @@ pub struct SourceBook {
     pub status: String,
     /// Mid of the venue's unbucketed book (0 when it has none).
     pub mid: f64,
+    /// Best bid and ask of the unbucketed book (0 when missing).
+    pub best_bid: f64,
+    pub best_ask: f64,
+    /// Feed latency median and p95 in ms, when the venue has a clock.
+    pub latency: Option<(f64, f64)>,
     pub bids: Arc<Vec<(f64, f64)>>,
     pub asks: Arc<Vec<(f64, f64)>>,
 }

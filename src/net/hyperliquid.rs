@@ -3,7 +3,12 @@
 //!
 //! `l2Book` pushes the top 20 levels per side as a full snapshot each time.
 //! [`HlBook`] diffs consecutive snapshots into deltas, so the heatmap keeps its
-//! history and metrics see ordinary book changes. Builder-deployed dexes (such
+//! history and metrics see ordinary book changes.
+//!
+//! The `l2Book` socket channel is throttled (measured: one push every ~11 s,
+//! main dex and HIP-3 alike), while `bbo` streams every block. So the session
+//! polls the REST `l2Book` for depth and folds `bbo` into the top of the book
+//! between polls. Builder-deployed dexes (such
 //! as trade.xyz) use the same API with `dex:COIN` names.
 
 use std::collections::HashMap;
@@ -28,7 +33,7 @@ pub fn dex_of(coin: &str) -> Option<&str> {
 }
 
 pub fn subscribe_msgs(coin: &str) -> Vec<String> {
-    ["l2Book", "trades", "activeAssetCtx"]
+    ["l2Book", "bbo", "trades", "activeAssetCtx"]
         .iter()
         .map(|t| {
             serde_json::json!({
@@ -175,6 +180,13 @@ struct WsBook<'a> {
 }
 
 #[derive(Deserialize)]
+struct WsBbo<'a> {
+    time: u64,
+    #[serde(borrow)]
+    bbo: [Option<WsLevel<'a>>; 2],
+}
+
+#[derive(Deserialize)]
 struct WsTrade<'a> {
     side: &'a str,
     px: &'a str,
@@ -194,6 +206,12 @@ pub enum HlEvent {
         ts_ms: u64,
         bids: Vec<Level>,
         asks: Vec<Level>,
+    },
+    /// Best bid and ask, pushed every block.
+    Bbo {
+        ts_ms: u64,
+        bid: Option<Level>,
+        ask: Option<Level>,
     },
     Trades(Vec<Trade>),
     Ctx(AssetCtx),
@@ -217,6 +235,15 @@ pub fn decode(text: &str, received_at_ms: u64) -> Option<HlEvent> {
                 ts_ms: b.time,
                 bids: side(&b.levels[0]),
                 asks: side(&b.levels[1]),
+            })
+        }
+        "bbo" => {
+            let b: WsBbo = serde_json::from_str(raw()?).ok()?;
+            let lvl = |l: &Option<WsLevel>| l.as_ref().and_then(|l| Some((num(l.px)?, num(l.sz)?)));
+            Some(HlEvent::Bbo {
+                ts_ms: b.time,
+                bid: lvl(&b.bbo[0]),
+                ask: lvl(&b.bbo[1]),
             })
         }
         "trades" => {
@@ -262,6 +289,8 @@ pub struct HlBook {
     live: bool,
     last_ts: u64,
     last_oi_ms: u64,
+    /// Latest `bbo`, re-applied over a book snapshot older than it.
+    last_bbo: Option<(u64, Option<Level>, Option<Level>)>,
 }
 
 impl HlBook {
@@ -272,6 +301,7 @@ impl HlBook {
             live: false,
             last_ts: 0,
             last_oi_ms: 0,
+            last_bbo: None,
         }
     }
 
@@ -298,10 +328,60 @@ impl HlBook {
         out
     }
 
+    /// Puts `bid`/`ask` on top of the book: levels through them are removed
+    /// and their own size set. Returns the per-side changes.
+    fn apply_bbo(&mut self, bid: Option<Level>, ask: Option<Level>) -> (Vec<Level>, Vec<Level>) {
+        fn top(
+            side: &mut Side,
+            best: Option<Level>,
+            through: impl Fn(f64, f64) -> bool,
+        ) -> Vec<Level> {
+            let Some((bp, bq)) = best else {
+                return Vec::new();
+            };
+            let mut out: Vec<Level> = side
+                .keys()
+                .filter(|p| through(p.0, bp))
+                .map(|p| (p.0, 0.0))
+                .collect();
+            for (p, _) in &out {
+                side.remove(&OrderedFloat(*p));
+            }
+            if side.get(&OrderedFloat(bp)) != Some(&bq) {
+                side.insert(OrderedFloat(bp), bq);
+                out.push((bp, bq));
+            }
+            out
+        }
+        (
+            top(&mut self.bids, bid, |p, best| p > best),
+            top(&mut self.asks, ask, |p, best| p < best),
+        )
+    }
+
     pub fn on_event(&mut self, ev: HlEvent, out: &mut Vec<FeedEvent>) {
         match ev {
+            HlEvent::Bbo { ts_ms, bid, ask } => {
+                if !self.live || ts_ms < self.last_ts {
+                    self.last_bbo = Some((ts_ms, bid, ask));
+                    return;
+                }
+                if self.last_bbo.is_some_and(|(t, _, _)| ts_ms < t) {
+                    return;
+                }
+                self.last_bbo = Some((ts_ms, bid, ask));
+                let (bids, asks) = self.apply_bbo(bid, ask);
+                if !bids.is_empty() || !asks.is_empty() {
+                    out.push(FeedEvent::BookDelta {
+                        event_ms: ts_ms,
+                        bids,
+                        asks,
+                    });
+                }
+            }
             HlEvent::Book { ts_ms, bids, asks } => {
-                if ts_ms < self.last_ts {
+                // Equal times are the same book (socket and poll overlap).
+                if ts_ms <= self.last_ts {
                     return;
                 }
                 self.last_ts = ts_ms;
@@ -313,8 +393,16 @@ impl HlBook {
                     out.push(FeedEvent::Status(ConnState::Live, "Live".into()));
                     return;
                 }
-                let bids = Self::diff(&mut self.bids, &bids);
-                let asks = Self::diff(&mut self.asks, &asks);
+                let mut bids = Self::diff(&mut self.bids, &bids);
+                let mut asks = Self::diff(&mut self.asks, &asks);
+                // A newer `bbo` already moved the top past this snapshot.
+                if let Some((t, b, a)) = self.last_bbo {
+                    if t > ts_ms {
+                        let (bb, aa) = self.apply_bbo(b, a);
+                        bids.extend(bb);
+                        asks.extend(aa);
+                    }
+                }
                 if !bids.is_empty() || !asks.is_empty() {
                     out.push(FeedEvent::BookDelta {
                         event_ms: ts_ms,

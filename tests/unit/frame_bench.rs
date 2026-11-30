@@ -328,6 +328,39 @@ fn frame_bench() {
             .sum();
         println!("  pane {n:<12} vertices={v:>7}  tessellate={dt:6.3} ms");
     }
+    // Shape mix per pane: which primitives the vertices come from.
+    for (i, n) in names.iter().enumerate() {
+        let (out, _) = render_only(&ctx, &mut panes, &state, 2e4 + i as f64, Some(i));
+        let mut mix: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
+        for cs in out.shapes {
+            let kind = match &cs.shape {
+                egui::Shape::Rect(_) => "rect",
+                egui::Shape::Path(_) => "path",
+                egui::Shape::LineSegment { .. } => "segment",
+                egui::Shape::Mesh(_) => "mesh",
+                egui::Shape::Text(_) => "text",
+                egui::Shape::Circle(_) => "circle",
+                egui::Shape::Vec(_) => "vec",
+                _ => "other",
+            };
+            let prims = ctx.tessellate(vec![cs], PPP);
+            let v: usize = prims
+                .iter()
+                .map(|p| match &p.primitive {
+                    egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+                    _ => 0,
+                })
+                .sum();
+            let e = mix.entry(kind).or_default();
+            e.0 += 1;
+            e.1 += v;
+        }
+        let parts: Vec<String> = mix
+            .iter()
+            .map(|(k, (c, v))| format!("{k} {c}×→{v}v"))
+            .collect();
+        println!("  mix  {n:<12} {}", parts.join("  "));
+    }
     println!(
         "CPU-bound ceiling ≈ {:.0} fps (mean), {:.0} fps (p99)",
         1e3 / mean_total,

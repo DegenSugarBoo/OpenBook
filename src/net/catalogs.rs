@@ -166,11 +166,8 @@ pub fn hyperliquid_rows(body: &str) -> Result<Vec<CatalogRow>, String> {
 }
 
 async fn get(url: &str) -> Result<String, String> {
-    super::http::client()
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
+    super::http::send(|c| c.get(url))
+        .await?
         .error_for_status()
         .map_err(|e| e.to_string())?
         .text()
@@ -179,18 +176,17 @@ async fn get(url: &str) -> Result<String, String> {
 }
 
 async fn post(body: String) -> Result<String, String> {
-    super::http::client()
-        .post(hyperliquid::INFO_URL)
-        .header("content-type", "application/json")
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
-        .map_err(|e| e.to_string())
+    super::http::send(|c| {
+        c.post(hyperliquid::INFO_URL)
+            .header("content-type", "application/json")
+            .body(body.clone())
+    })
+    .await?
+    .error_for_status()
+    .map_err(|e| e.to_string())?
+    .text()
+    .await
+    .map_err(|e| e.to_string())
 }
 
 async fn fetch_rows(venue: Venue) -> Result<Vec<CatalogRow>, String> {

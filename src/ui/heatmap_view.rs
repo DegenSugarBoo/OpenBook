@@ -106,7 +106,6 @@ impl HeatmapView {
             last_newest_ts: 0,
             last_now: 0.0,
             last_frame: None,
-            // Dev aid: `OPENBOOK_MIN_SIZE=10` starts with that filter.
             min_qty: 0.0,
             min_qty_input: "0".into(),
             contrast: 1.0,
@@ -245,10 +244,6 @@ impl HeatmapView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) -> HeatmapFrame {
-        if let Some(m) = min_size_env().filter(|m| *m != self.min_qty) {
-            self.min_qty = m;
-            self.min_qty_input = format!("{m}");
-        }
         let frame_now = Instant::now();
         let dt = self
             .last_frame
@@ -745,15 +740,25 @@ impl HeatmapView {
         }
         flush(acc, &mut drawn);
         painter.add(egui::Shape::mesh(mesh));
+        // Biggest first; a label that would overlap one already placed is
+        // skipped, so clustered prints stay readable.
+        labels.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut placed: Vec<Rect> = Vec::with_capacity(labels.len());
         for (pos, notional, r) in labels {
             let galley = painter.layout_no_wrap(
                 compact_notional(notional),
                 FontId::monospace(9.0),
                 Color32::from_rgb(240, 244, 248),
             );
-            if galley.size().x < r * 1.9 {
-                painter.galley(pos - galley.size() / 2.0, galley, Color32::WHITE);
+            if galley.size().x >= r * 1.9 {
+                continue;
             }
+            let rect = Rect::from_center_size(pos, galley.size()).expand(1.0);
+            if placed.iter().any(|p| p.intersects(rect)) {
+                continue;
+            }
+            placed.push(rect);
+            painter.galley(rect.min + vec2(1.0, 1.0), galley, Color32::WHITE);
         }
     }
 
@@ -826,6 +831,9 @@ impl HeatmapView {
         let max = self.profile_max.max(1e-9);
         let w = strip.width() - 4.0;
         let row_h = strip.height() / rows as f32;
+        // Every bar goes into one untextured mesh: hundreds of rows as one
+        // shape, with no per-rect anti-aliasing feather to tessellate.
+        let mut mesh = egui::Mesh::default();
         for (i, &(b, a)) in self.profile.iter().enumerate() {
             let q = b.max(a);
             if q <= max * 0.004 {
@@ -840,11 +848,12 @@ impl HeatmapView {
                     let mut x = strip.left() + 1.0;
                     for (src, &sq) in state.sources.iter().zip(row) {
                         let seg = sq / sum * len;
-                        painter.rect_filled(
-                            Rect::from_min_max(pos2(x, y0), pos2(x + seg, y0 + row_h - 0.6)),
-                            0.0,
-                            super::venue_badge::venue_colour(src.id.venue).gamma_multiply(0.8),
-                        );
+                        if seg > 0.0 {
+                            mesh.add_colored_rect(
+                                Rect::from_min_max(pos2(x, y0), pos2(x + seg, y0 + row_h - 0.6)),
+                                super::venue_badge::venue_colour(src.id.venue).gamma_multiply(0.8),
+                            );
+                        }
                         x += seg;
                     }
                     continue;
@@ -852,14 +861,16 @@ impl HeatmapView {
             }
             let t = self.ring.intensity(q).max(0.35);
             let color = self.ring.ramp_color(t);
-            painter.rect_filled(
+            mesh.add_colored_rect(
                 Rect::from_min_max(
                     pos2(strip.left() + 1.0, y0),
                     pos2(strip.left() + 1.0 + len, y0 + row_h - 0.6),
                 ),
-                0.0,
                 color,
             );
+        }
+        if !mesh.is_empty() {
+            painter.add(egui::Shape::mesh(mesh));
         }
         moving
     }
@@ -1025,6 +1036,19 @@ impl HeatmapView {
             ) {
                 self.target.offset_ms = 0.0;
             }
+        }
+        // A min size hides thinner levels: say so, with a one-click clear.
+        if self.min_qty > 0.0
+            && chip(
+                ui,
+                &mut x,
+                &format!("Filter ≥ {} · Clear", self.min_qty_input.trim()),
+                Color32::from_rgb(251, 191, 36),
+                "chip_filter",
+            )
+        {
+            self.min_qty = 0.0;
+            self.min_qty_input = "0".into();
         }
         if !self.follow_price && chip(ui, &mut x, "⌖ Re-center", ACCENT, "chip_center") {
             self.follow_price = true;
@@ -1204,9 +1228,18 @@ fn draw_bbo(painter: &egui::Painter, map: &Mapping, state: &StateSnapshot, now: 
         .saturating_sub(1);
     let mut bid_pts: Vec<Pos2> = Vec::with_capacity((slices.len() - start) * 2 + 2);
     let mut ask_pts: Vec<Pos2> = Vec::with_capacity((slices.len() - start) * 2 + 2);
+    // A step line: consecutive columns at the same price extend one segment
+    // instead of adding two points each (most 100 ms columns don't move the
+    // touch), which keeps the path short for the tessellator.
     let emit = |pts: &mut Vec<Pos2>, x0: f32, x1: f32, price: Option<f64>| {
         if let Some(p) = price {
             let y = map.y(p);
+            if let [.., a, b] = pts.as_mut_slice() {
+                if a.y == y && b.y == y && (b.x - x0).abs() < 0.5 {
+                    b.x = x1;
+                    return;
+                }
+            }
             pts.push(pos2(x0, y));
             pts.push(pos2(x1, y));
         }
@@ -1230,11 +1263,17 @@ fn draw_bbo(painter: &egui::Painter, map: &Mapping, state: &StateSnapshot, now: 
         if let Some(last) = slices.last() {
             let x0 = map.x((last.timestamp_ms as f64).max(map.t0));
             let x1 = map.x(now.min(map.t1));
-            if bid_pts.len() >= 2 {
-                bid_pts.truncate(bid_pts.len() - 2);
-            }
-            if ask_pts.len() >= 2 {
-                ask_pts.truncate(ask_pts.len() - 2);
+            // Pull the last stretch back to where the newest column starts;
+            // the live book's touch is drawn from there.
+            for pts in [&mut bid_pts, &mut ask_pts] {
+                if let [.., a, b] = pts.as_mut_slice() {
+                    if a.x < x0 - 0.5 {
+                        b.x = x0;
+                    } else {
+                        let n = pts.len();
+                        pts.truncate(n - 2);
+                    }
+                }
             }
             emit(&mut bid_pts, x0, x1, state.bids.first().map(|l| l.0));
             emit(&mut ask_pts, x0, x1, state.asks.first().map(|l| l.0));
@@ -1436,10 +1475,3 @@ fn unix_ms() -> f64 {
 #[cfg(test)]
 #[path = "../../tests/unit/heatmap_view_tests.rs"]
 mod tests;
-
-/// Dev aid: the min size from `OPENBOOK_DEMO_STEPS`, else `OPENBOOK_MIN_SIZE`.
-fn min_size_env() -> Option<f64> {
-    super::frame_probe::demo_step()
-        .map(|(m, _)| m)
-        .or_else(|| std::env::var("OPENBOOK_MIN_SIZE").ok()?.parse().ok())
-}

@@ -52,6 +52,8 @@ It needs no GPU shaders or web stack. The whole UI is [egui](https://github.com/
   - One select-loop task per connection.
   - A tested depth-sync state machine handles bridging the snapshot, gaps, duplicates and out-of-order updates. A gap resyncs in place without reconnecting.
   - Reconnects use jittered backoff; time is resynced every minute.
+  - Hyperliquid's `l2Book` socket channel only pushes every ~11 s, so its depth is polled over REST (every 0.5 s, spaced out to stay within half the per-IP rate limit when several markets are open, with backoff on errors). The `bbo` channel keeps the top of the book current between polls.
+  - Hostnames go to the system resolver. If it returns a sinkhole address, or connecting to its answer fails, that host switches to DNS-over-HTTPS (Cloudflare 1.1.1.1). `OPENBOOK_DOH=off` turns that off and `OPENBOOK_DOH=force` always uses it.
   - REST weight is about 7 per minute in steady state.
   - The UI is woken by data, not by polling.
 - **Workspace**
@@ -66,7 +68,8 @@ It needs no GPU shaders or web stack. The whole UI is [egui](https://github.com/
   - A strip under the stats lists the venue markets in the book, each with its feed state, share of depth near mid and price basis.
   - Cumulative and segregated at once: the heatmap shows total liquidity, while the ladder bars and the book profile are split by venue colour. Hovering a ladder row gives each venue's size and share.
   - Venues can disagree on price by a few bps; the ladder then reads "crossed" in amber instead of hiding the gap.
-  - Hyperliquid streams 20 levels a side and has no server-time endpoint, so its depth is shallow and latency reads N/A.
+  - Hyperliquid serves 20 levels a side and has no server-time endpoint, so its depth is shallow and has no latency figure; FEED shows the slowest venue that reports one.
+  - Each venue's own best bid and ask is marked on the ladder with a notch in its colour.
 - **Venue layer**
   - Each venue adapter turns its own wire format and sync rules into one set of normalized events (book snapshot and delta, trade, liquidation, mark, open interest, clock).
   - Instruments carry tick, lot and contract size, so sizes are always base units and notionals USD.
@@ -166,7 +169,7 @@ These figures are from an Apple M4 on live BTCUSDT. Full method and numbers are 
 |---|---|
 | Frame rate while live | 60 fps, one dropped frame in 200 s |
 | Uncapped frame rate | ~440 fps live; whole-UI CPU 0.36 ms per frame (headless) |
-| CPU per frame | 4.2 ms p50, 5.3 ms p99 |
+| App code per frame | 1.0–1.3 ms p50, 1.8–2.6 ms p99 (combined book: 1.3 / 2.9 ms); varies with how busy the market is |
 | Heatmap zoom frame | 0.021 ms, was 6.9 ms |
 | Memory | ~200 MB, flat; was ~700 MB and growing |
 
@@ -179,12 +182,10 @@ cargo test --release frame_bench -- --ignored --nocapture          # whole-UI fr
 OPENBOOK_NO_VSYNC=1 OPENBOOK_FRAME_STATS=1 cargo run --release     # uncapped fps
 ```
 
-Recording and screenshots (needs `ffmpeg` on the path for video):
+Screenshots:
 
 ```bash
 OPENBOOK_WINDOW=1000x624 cargo run --release          # window size in points
-OPENBOOK_MIN_SIZE=10 OPENBOOK_LADDER_GROUP=5 cargo run --release   # start with these settings
-OPENBOOK_RECORD=out.mov OPENBOOK_RECORD_START=180 OPENBOOK_RECORD_SECS=30 cargo run --release
 OPENBOOK_SNAPSHOT=out.ppm OPENBOOK_SNAPSHOT_SECS=20 cargo run --release   # one frame, then quit
 ```
 

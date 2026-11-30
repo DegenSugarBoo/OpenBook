@@ -191,9 +191,14 @@ impl StatsBar {
             ));
 
             strip.tile(ui, "FLOW 10s", |ui| {
-                mono(ui, &format!("{:.0}/s", flow.trades_per_sec), VALUE, 12.0);
+                mono(ui, &trade_rate(flow.trades_per_sec), VALUE, 12.0);
                 gauge(ui, self.buy_share, 44.0);
-                mono(ui, &format!("{:.0}% buy", self.buy_share * 100.0), LABEL, 11.0);
+                let buy = if total > 0.0 {
+                    format!("{:.0}% buy", self.buy_share * 100.0)
+                } else {
+                    "no trades".into()
+                };
+                mono(ui, &buy, LABEL, 11.0);
             })
             .on_hover_text(format!(
                 "Real executions per second (Σ l−f+1 of aggTrades) over 10 s.\n\
@@ -267,9 +272,27 @@ impl StatsBar {
             .on_hover_text("Forced liquidations: L = longs liquidated (forced sells), S = shorts");
 
             let lat = m.latency;
+            // Combined book: the slowest venue that reports latency.
+            let venue_lat: Vec<_> = state
+                .sources
+                .iter()
+                .filter_map(|s| Some((s.id.venue, s.latency?)))
+                .collect();
+            let worst = venue_lat
+                .iter()
+                .map(|&(_, l)| l)
+                .max_by(|a, b| a.0.total_cmp(&b.0));
             strip.reserve(ui, "999ms p95 999");
-            strip.tile(ui, "FEED", |ui| {
-                let (text, color) = if lat.stale {
+            let feed = strip.tile(ui, "FEED", |ui| {
+                let (text, color) = if !state.sources.is_empty() {
+                    match worst {
+                        Some((med, _)) => (
+                            format!("{med:.0}ms"),
+                            if med > 250.0 { WARN } else { VALUE },
+                        ),
+                        None => ("—".into(), DIM),
+                    }
+                } else if lat.stale {
                     (format!("STALE {:.1}s", lat.since_last_depth_ms as f64 / 1e3), DOWN)
                 } else if lat.valid {
                     let c = if lat.median_ms > 250.0 { WARN } else { VALUE };
@@ -280,17 +303,46 @@ impl StatsBar {
                     ("—".into(), DIM)
                 };
                 mono(ui, &text, color, 12.0);
-                if lat.valid && !lat.stale {
+                if !state.sources.is_empty() {
+                    if let Some((_, p95)) = worst {
+                        mono(ui, &format!("p95 {p95:.0}"), LABEL, 11.0);
+                    }
+                } else if lat.valid && !lat.stale {
                     mono(ui, &format!("p95 {:.0}", lat.p95_ms), LABEL, 11.0);
                 }
-            })
-            .on_hover_text(format!(
-                "Exchange event → local receive latency (rolling median / p95 of {} depth events).\n\
-                 Clock offset {} ms.",
-                lat.samples, lat.offset_ms
-            ));
+            });
+            if state.sources.is_empty() {
+                feed.on_hover_text(format!(
+                    "Exchange event → local receive latency (rolling median / p95 of {} depth events).\n\
+                     Clock offset {} ms.",
+                    lat.samples, lat.offset_ms
+                ));
+            } else {
+                let mut tip = String::from(
+                    "Exchange event → local receive latency, slowest venue shown.\n",
+                );
+                for s in state.sources.iter() {
+                    match s.latency {
+                        Some((med, p95)) => {
+                            tip += &format!("\n{}: {med:.0}ms (p95 {p95:.0})", s.id.venue.short())
+                        }
+                        None => tip += &format!("\n{}: n/a (no exchange clock)", s.id.venue.short()),
+                    }
+                }
+                feed.on_hover_text(tip);
+            }
         });
         animating
+    }
+}
+
+/// Trades per second: whole numbers, with a decimal below 10/s so a thin
+/// market doesn't read "0/s".
+pub(super) fn trade_rate(per_sec: f64) -> String {
+    if per_sec > 0.0 && per_sec < 10.0 {
+        format!("{per_sec:.1}/s")
+    } else {
+        format!("{per_sec:.0}/s")
     }
 }
 

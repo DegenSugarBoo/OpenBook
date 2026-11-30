@@ -85,6 +85,15 @@ impl FlowView {
             pill(ui, "Vacuum", agg.vacuum, VACUUM)
                 .on_hover_text("More liquidity vanished than was filled: the book stepped away");
             pill(ui, "Normal", agg.normal, NORMAL);
+            if !state.sources.is_empty() {
+                ui.label(egui::RichText::new("≈ combined").color(LABEL).small())
+                    .on_hover_text(
+                        "Bursts are classified against the summed book. Venues update at \
+                         different times (and Hyperliquid depth is polled), so liquidity can \
+                         look pulled when one venue's book simply hasn't refreshed yet: \
+                         PULLED and Vacuum read high here. Open a single venue for exact numbers.",
+                    );
+            }
         });
         ui.add_space(4.0);
 

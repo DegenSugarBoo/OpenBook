@@ -28,12 +28,28 @@ pub fn client() -> &'static reqwest::Client {
     })
 }
 
+/// Sends the request `build` makes. If it can't connect on system-DNS
+/// addresses (an ISP sinkhole, say), the host moves to DNS-over-HTTPS and the
+/// request is sent once more.
+pub async fn send(
+    build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, String> {
+    match build(client()).send().await {
+        Err(e) if e.is_connect() || e.is_timeout() => {
+            let host = e.url().and_then(|u| u.host_str()).map(str::to_owned);
+            if host.is_some_and(|h| super::dns::distrust_system(&h)) {
+                build(client()).send().await.map_err(|e| e.to_string())
+            } else {
+                Err(e.to_string())
+            }
+        }
+        r => r.map_err(|e| e.to_string()),
+    }
+}
+
 pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, String> {
-    let resp = client()
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
+    let resp = send(|c| c.get(url))
+        .await?
         .error_for_status()
         .map_err(|e| e.to_string())?;
     resp.json::<T>().await.map_err(|e| e.to_string())

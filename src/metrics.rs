@@ -390,6 +390,11 @@ impl MetricsEngine {
     }
 
     /// Current best clock offset (local - exchange, ms), if one was measured.
+    /// Feed latency as of the last depth event.
+    pub fn latency(&self) -> LatencyStats {
+        self.lat_stats
+    }
+
     pub fn clock_offset(&self) -> Option<i64> {
         self.has_offset.then_some(self.offset_ms)
     }

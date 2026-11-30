@@ -118,6 +118,9 @@ struct Read {
     live: bool,
     status: String,
     mid: f64,
+    best_bid: f64,
+    best_ask: f64,
+    latency: Option<(f64, f64)>,
     tick: Option<f64>,
     bids: Vec<Level>,
     asks: Vec<Level>,
@@ -199,14 +202,22 @@ impl Combiner {
             .cloned()
             .collect();
         src.seen_liqs = st.liquidation_total;
-        let mid = match (book.best_bid(), book.best_ask()) {
-            (Some((b, _)), Some((a, _))) => (a + b) / 2.0,
-            _ => 0.0,
+        let best_bid = book.best_bid().map_or(0.0, |(p, _)| p);
+        let best_ask = book.best_ask().map_or(0.0, |(p, _)| p);
+        let mid = if best_bid > 0.0 && best_ask > 0.0 {
+            (best_bid + best_ask) / 2.0
+        } else {
+            0.0
         };
+        let lat = st.metrics.latency();
+        let latency = (lat.valid && !lat.stale).then_some((lat.median_ms, lat.p95_ms));
         Read {
             live,
             status: st.status_msg.clone(),
             mid,
+            best_bid,
+            best_ask,
+            latency,
             tick: st.instrument.as_ref().map(|i| i.tick_size),
             bids,
             asks,
@@ -254,6 +265,9 @@ impl Combiner {
                     live: r.live,
                     status: r.status.clone(),
                     mid: r.mid,
+                    best_bid: r.best_bid,
+                    best_ask: r.best_ask,
+                    latency: r.latency,
                     bids: Arc::default(),
                     asks: Arc::default(),
                 })
@@ -270,6 +284,9 @@ impl Combiner {
                 live: r.live,
                 status: r.status.clone(),
                 mid: r.mid,
+                best_bid: r.best_bid,
+                best_ask: r.best_ask,
+                latency: r.latency,
                 bids: Arc::new(r.bids.clone()),
                 asks: Arc::new(r.asks.clone()),
             })

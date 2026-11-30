@@ -2,7 +2,7 @@
 name = "cli_ob"
 version = "0.2.0"
 edition = "2021"
-description = "Real-time Binance Futures order book viewer with egui GUI"
+description = "Real-time order book heatmap and flow viewer for Binance, Bybit and Hyperliquid"
 license = "MIT"
 readme = "README.md"
 

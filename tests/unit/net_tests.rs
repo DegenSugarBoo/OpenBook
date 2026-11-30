@@ -377,3 +377,13 @@ fn live_combined() {
     );
     h.trigger();
 }
+
+#[test]
+fn hl_book_poll_shares_a_rate_budget() {
+    use super::push_session::hl_poll_interval;
+    use std::time::Duration;
+    assert_eq!(hl_poll_interval(0), Duration::from_millis(500));
+    assert_eq!(hl_poll_interval(1), Duration::from_millis(500));
+    // Ten markets: each at 2 s, all of them together at 5 requests/s.
+    assert_eq!(hl_poll_interval(10), Duration::from_secs(2));
+}

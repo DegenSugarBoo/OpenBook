@@ -188,7 +188,6 @@ pub struct OrderBookApp {
     // Heatmap state
     last_interaction_time: Instant,
     started: Instant,
-    demo_switched: bool,
     /// Repaint-on-data hook handed to the network tasks.
     on_data: Option<crate::net::OnData>,
 }
@@ -394,36 +393,12 @@ impl OrderBookApp {
             frame_probe: frame_probe::FrameProbe::from_env(),
             last_interaction_time: Instant::now(),
             started: Instant::now(),
-            demo_switched: false,
             on_data: None,
         }
     }
 
     /// Opens `id` as the primary market (restarting it if it already is),
     /// using the catalog's spelling of the symbol.
-    /// Dev aid: plays `OPENBOOK_DEMO_SWITCH` (see `frame_probe::demo_switch`).
-    fn demo_switch(&mut self, t: f64) {
-        if self.demo_switched {
-            return;
-        }
-        let Some((query, market)) = frame_probe::demo_switch(t) else {
-            return;
-        };
-        if !self.picker.open {
-            self.picker.open_fresh();
-        }
-        self.picker.query = query;
-        if let Some(m) = market {
-            self.demo_switched = true;
-            if let Some(id) = crate::markets::Markets::from_env_list(&m)
-                .into_iter()
-                .next()
-            {
-                self.open_market(id);
-            }
-        }
-    }
-
     fn open_market(&mut self, id: MarketId) {
         let typed = id.symbol.trim();
         let typed = if typed.is_empty() {
@@ -667,9 +642,20 @@ impl eframe::App for OrderBookApp {
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let started = Instant::now();
         if let Some(probe) = self.frame_probe.as_mut() {
             probe.on_frame(frame.info().cpu_usage);
         }
+        self.frame_ui(root_ui, frame);
+        if let Some(probe) = self.frame_probe.as_mut() {
+            probe.on_ui(started.elapsed());
+        }
+    }
+}
+
+impl OrderBookApp {
+    /// One frame of the app: header, stats, panes.
+    fn frame_ui(&mut self, root_ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &root_ui.ctx().clone();
         frame_probe::snapshot_tick(ctx, self.started);
 
@@ -686,10 +672,6 @@ impl eframe::App for OrderBookApp {
             return;
         };
         let state = state.clone();
-        frame_probe::record_tick(ctx, self.started, state.metrics.flow[1].trades_per_sec);
-        if let Some(t) = frame_probe::record_elapsed() {
-            self.demo_switch(t);
-        }
 
         self.sync_profile_indices();
         if self.persist_layout_store_on_next_frame {
@@ -897,22 +879,7 @@ impl eframe::App for OrderBookApp {
                     .min(HISTORY_MAX_AGE_MS)
                     / 1_000;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let latency_text = if state.latency_ms >= 0 {
-                        format!("{}ms", state.latency_ms)
-                    } else {
-                        "N/A".to_string()
-                    };
-                    ui.label(
-                        egui::RichText::new(latency_text)
-                            .color(egui::Color32::from_rgb(255, 200, 50))
-                            .small(),
-                    );
-                    ui.label(
-                        egui::RichText::new("Latency:")
-                            .color(egui::Color32::GRAY)
-                            .small(),
-                    );
-
+                    // Feed latency lives in the stats strip's FEED tile.
                     // Heatmap slice count
                     ui.label(
                         egui::RichText::new(format!("{}s", history_span_secs))
@@ -1245,6 +1212,7 @@ impl OrderBookApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(2.0);
 
                 ui.horizontal(|ui| {
@@ -1340,27 +1308,24 @@ impl OrderBookApp {
                     format!("{:.6} {}", impact.total_qty_filled, qty_symbol),
                     egui::Color32::WHITE,
                 );
-                row(
-                    "Notional:",
-                    format!("${:.2}", impact.total_notional),
-                    egui::Color32::WHITE,
-                );
-
-                let status = if impact.fully_filled {
-                    (
-                        format!("Fully filled (${:.2})", impact.total_notional),
+                // One row for notional and fill status keeps the pane short
+                // enough to show everything at its default size.
+                if impact.fully_filled {
+                    row(
+                        "Filled:",
+                        format!("${:.2} ✓", impact.total_notional),
                         BID_COLOR,
-                    )
+                    );
                 } else {
-                    (
+                    row(
+                        "Filled:",
                         format!(
-                            "Partial fill (${:.2} of ${:.2})",
+                            "${:.2} of ${:.2} (partial)",
                             impact.total_notional, self.impact_notional_usd
                         ),
                         AMBER_COLOR,
-                    )
-                };
-                row("Status:", status.0, status.1);
+                    );
+                }
             });
     }
 }

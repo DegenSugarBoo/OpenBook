@@ -58,15 +58,6 @@ pub(super) struct LadderView {
     last_trade: Option<(f64, bool)>,
 }
 
-/// Dev aid: grouping index from `OPENBOOK_DEMO_STEPS`, else
-/// `OPENBOOK_LADDER_GROUP` (ticks per row, e.g. 5).
-fn group_env() -> Option<usize> {
-    let g = super::frame_probe::demo_step()
-        .map(|(_, g)| g)
-        .or_else(|| std::env::var("OPENBOOK_LADDER_GROUP").ok()?.parse().ok())?;
-    GROUPS.iter().position(|&x| x == g)
-}
-
 impl LadderView {
     fn set_group(&mut self, i: usize) {
         self.group_idx = i;
@@ -78,7 +69,7 @@ impl LadderView {
 
     pub fn new() -> Self {
         Self {
-            group_idx: group_env().unwrap_or(0),
+            group_idx: 0,
             show_cumulative: true,
             last_frame: None,
             last_epoch: u64::MAX,
@@ -100,9 +91,6 @@ impl LadderView {
 
     /// Draws the ladder. Returns true while an animation is in flight.
     pub fn show(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) -> bool {
-        if let Some(g) = group_env().filter(|g| *g != self.group_idx) {
-            self.set_group(g);
-        }
         let now = Instant::now();
         let dt = self
             .last_frame
@@ -299,6 +287,31 @@ impl LadderView {
                     painter.rect_filled(row, 0.0, c.gamma_multiply(0.22 * a.max(0.0)));
                 }
 
+                // Combined book: a venue-coloured notch on the row holding
+                // each venue's own best bid/ask, so a crossed book shows who
+                // is quoting where.
+                if !state.sources.is_empty() {
+                    let eps = tick * 1e-6;
+                    let mut notch_x = rect.left() + 1.0;
+                    for src in state.sources.iter().filter(|s| s.live) {
+                        let best = if is_bid { src.best_bid } else { src.best_ask };
+                        let here = best > 0.0
+                            && if is_bid {
+                                best >= price - eps && best < price + bucket - eps
+                            } else {
+                                best <= price + eps && best > price - bucket + eps
+                            };
+                        if here {
+                            painter.rect_filled(
+                                Rect::from_min_size(pos2(notch_x, y + 1.0), vec2(3.0, ROW_H - 2.0)),
+                                0.0,
+                                venue_colour(src.id.venue),
+                            );
+                            notch_x += 4.0;
+                        }
+                    }
+                }
+
                 let is_wall = qty >= wall && median > 0.0;
                 let is_best = i == 0;
                 if is_wall {
@@ -470,7 +483,7 @@ impl LadderView {
             painter.text(
                 pos2(r.left() + 6.0, r.center().y),
                 Align2::LEFT_CENTER,
-                format!("{} {arrow}", format_price(price, state.price_decimals)),
+                format!("last {} {arrow}", format_price(price, state.price_decimals)),
                 font.clone(),
                 c,
             );
