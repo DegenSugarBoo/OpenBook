@@ -8,7 +8,7 @@ OpenBook is a native desktop app, written in pure Rust, for reading **Binance US
 
 It needs no GPU shaders or web stack. The whole UI is [egui](https://github.com/emilk/egui) meshes and one texture, so it runs on any machine with a window system: macOS, Linux and Windows.
 
-![OpenBook: heatmap, ladder, tape, flow and impact panes](assets/preview.png)
+![OpenBook live on BTCUSDT: stats strip, depth heatmap with trade bubbles, price ladder, sweep-grouped tape, Flow pane and market impact](assets/preview.png)
 
 ## Highlights
 
