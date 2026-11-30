@@ -581,20 +581,14 @@ impl HeatmapView {
         let (rect, resp) = ui.allocate_exact_size(vec2(110.0, 12.0), Sense::hover());
         let p = ui.painter();
         let n = 44;
-        let half = rect.height() / 2.0;
         for i in 0..n {
             let t = i as f32 / (n - 1) as f32;
             let x0 = rect.left() + rect.width() * i as f32 / n as f32;
             let x1 = rect.left() + rect.width() * (i + 1) as f32 / n as f32;
             p.rect_filled(
-                Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.top() + half)),
+                Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom())),
                 0.0,
-                self.ring.ramp_color(t, true),
-            );
-            p.rect_filled(
-                Rect::from_min_max(pos2(x0, rect.top() + half), pos2(x1, rect.bottom())),
-                0.0,
-                self.ring.ramp_color(t, false),
+                self.ring.ramp_color(t),
             );
         }
         resp.on_hover_text(format!(
@@ -770,14 +764,14 @@ impl HeatmapView {
         let w = strip.width() - 4.0;
         let row_h = strip.height() / rows as f32;
         for (i, &(b, a)) in self.profile.iter().enumerate() {
-            let (q, is_bid) = if b >= a { (b, true) } else { (a, false) };
+            let q = b.max(a);
             if q <= max * 0.004 {
                 continue;
             }
             let len = (q / max).sqrt().min(1.0) * w;
             let y0 = strip.top() + i as f32 * row_h;
             let t = self.ring.intensity(q).max(0.35);
-            let color = self.ring.ramp_color(t, is_bid);
+            let color = self.ring.ramp_color(t);
             painter.rect_filled(
                 Rect::from_min_max(
                     pos2(strip.left() + 1.0, y0),

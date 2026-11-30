@@ -1,4 +1,4 @@
-use super::{nice_bucket, HeatRing};
+use super::{nice_bucket, ramp, HeatRing, HEATMAP_BG, LUT_N};
 use crate::models::DepthSlice;
 use std::sync::Arc;
 
@@ -130,4 +130,26 @@ fn bucket_is_never_finer_than_a_pixel() {
     let mut free = HeatRing::new(16, 2048);
     free.sync(&[slice(1_000, 100.0, 1.0)], 99.0, 101.0, 0.001, 0.0);
     assert!(free.bucket() < ring.bucket());
+}
+
+#[test]
+fn ramp_is_monotonic_in_luminance_and_clears_the_background() {
+    let lum = |c: eframe::egui::Color32| {
+        0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
+    };
+    let mut prev = lum(HEATMAP_BG);
+    for i in 0..LUT_N {
+        let l = lum(ramp(i as f32 / (LUT_N - 1) as f32));
+        assert!(l > prev - 0.5, "luminance dips at {i}: {l} < {prev}");
+        prev = l;
+    }
+    // Thinnest visible liquidity is distinguishable from empty cells.
+    assert!(lum(ramp(0.0)) > lum(HEATMAP_BG) + 4.0);
+}
+
+#[test]
+fn bid_and_ask_cells_share_one_ramp() {
+    let ring = HeatRing::new(4, 4);
+    assert_eq!(ring.ramp_color(0.7), ring.ramp_color(0.7));
+    assert_eq!(ring.color(3.0, 1.0), ring.color(-3.0, 1.0));
 }

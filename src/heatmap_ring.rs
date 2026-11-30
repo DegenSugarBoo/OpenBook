@@ -76,8 +76,7 @@ pub struct HeatRing {
     /// Contrast exponent applied after the log mapping (1 = neutral, <1 brighter).
     gamma: f32,
     since_rescan: u32,
-    lut_bid: Vec<Color32>,
-    lut_ask: Vec<Color32>,
+    lut: Vec<Color32>,
     texture: Option<TextureHandle>,
     full_dirty: bool,
     dirty_slots: Vec<usize>,
@@ -106,11 +105,8 @@ impl HeatRing {
             scale_ref: 1.0,
             gamma: 1.0,
             since_rescan: 0,
-            lut_bid: (0..LUT_N)
-                .map(|i| ramp(i as f32 / (LUT_N - 1) as f32, true))
-                .collect(),
-            lut_ask: (0..LUT_N)
-                .map(|i| ramp(i as f32 / (LUT_N - 1) as f32, false))
+            lut: (0..LUT_N)
+                .map(|i| ramp(i as f32 / (LUT_N - 1) as f32))
                 .collect(),
             texture: None,
             full_dirty: true,
@@ -393,11 +389,7 @@ impl HeatRing {
             t.powf(self.gamma)
         };
         let i = (t * (LUT_N - 1) as f32) as usize;
-        if cell > 0.0 {
-            self.lut_bid[i]
-        } else {
-            self.lut_ask[i]
-        }
+        self.lut[i]
     }
 
     fn inv_log_max(&self) -> f32 {
@@ -413,14 +405,9 @@ impl HeatRing {
         t.powf(self.gamma)
     }
 
-    /// Color of `t` (0..1) on the bid or ask ramp.
-    pub fn ramp_color(&self, t: f32, is_bid: bool) -> Color32 {
-        let i = (t.clamp(0.0, 1.0) * (LUT_N - 1) as f32) as usize;
-        if is_bid {
-            self.lut_bid[i]
-        } else {
-            self.lut_ask[i]
-        }
+    /// Color of `t` (0..1) on the liquidity ramp.
+    pub fn ramp_color(&self, t: f32) -> Color32 {
+        self.lut[(t.clamp(0.0, 1.0) * (LUT_N - 1) as f32) as usize]
     }
 
     #[cfg(test)]
@@ -617,36 +604,32 @@ pub fn nice_bucket(raw: f64, tick: f64) -> f64 {
     tick * step * p
 }
 
-/// Bid: dark → green → cyan → lime → white. Ask: dark → red → magenta → amber → white.
-fn ramp(t: f32, is_bid: bool) -> Color32 {
-    let stops: [(f32, [u8; 3]); 5] = if is_bid {
-        [
-            (0.0, [5, 10, 5]),
-            (0.2, [0, 60, 30]),
-            (0.5, [0, 180, 120]),
-            (0.8, [180, 230, 80]),
-            (1.0, [255, 255, 220]),
-        ]
-    } else {
-        [
-            (0.0, [10, 5, 5]),
-            (0.2, [60, 0, 20]),
-            (0.5, [180, 30, 60]),
-            (0.8, [230, 160, 50]),
-            (1.0, [255, 255, 220]),
-        ]
-    };
+/// One side-neutral liquidity ramp: navy just above the background, blue,
+/// cyan, green, yellow, white. Luminance rises monotonically, so brightness
+/// alone says "how much", and blue-to-yellow stays legible for the common
+/// red/green colour-vision deficiencies. Green and red stay free for trades
+/// and the BBO lines; which side a level is on is read from the BBO.
+const RAMP_STOPS: [(f32, [u8; 3]); 6] = [
+    (0.0, [16, 26, 58]),
+    (0.22, [26, 64, 160]),
+    (0.45, [24, 150, 210]),
+    (0.62, [90, 205, 140]),
+    (0.82, [250, 215, 70]),
+    (1.0, [255, 255, 240]),
+];
+
+fn ramp(t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
-    for pair in stops.windows(2) {
+    for pair in RAMP_STOPS.windows(2) {
         let (t0, a) = pair[0];
         let (t1, b) = pair[1];
         if t <= t1 {
             let s = (t - t0) / (t1 - t0);
-            let mix = |i: usize| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * s) as u8;
+            let mix = |i: usize| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * s).round() as u8;
             return Color32::from_rgb(mix(0), mix(1), mix(2));
         }
     }
-    Color32::from_rgb(255, 255, 220)
+    Color32::from_rgb(255, 255, 240)
 }
 
 #[cfg(test)]
