@@ -75,3 +75,12 @@ fn eased_price_zoom_keeps_cursor_anchor_fixed() {
         assert!((price_at(&v.shown) - anchor).abs() < 1e-9);
     }
 }
+
+#[test]
+fn bubble_outline_cell_keeps_stroke_near_one_point() {
+    use super::ring_cell;
+    // Small bubbles get the thickest ring, big ones the thinnest.
+    assert_eq!(ring_cell(4.0), 1);
+    assert_eq!(ring_cell(26.0), 4);
+    assert!(ring_cell(8.0) <= ring_cell(14.0));
+}

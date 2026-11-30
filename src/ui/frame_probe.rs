@@ -38,11 +38,12 @@ impl FrameProbe {
         if now.duration_since(self.last_report) >= REPORT_EVERY && !self.cpu_ms.is_empty() {
             let secs = now.duration_since(self.last_report).as_secs_f32();
             let frames = self.interval_ms.len();
+            let stalls = self.interval_ms.iter().filter(|&&v| v > 10.0).count();
             let cpu = summary(&mut self.cpu_ms);
             let iv = summary(&mut self.interval_ms);
             eprintln!(
                 "frame-stats fps={:.1} cpu_ms p50={:.2} p95={:.2} p99={:.2} max={:.2} \
-                 interval_ms p50={:.2} p99={:.2} max={:.2} frames={frames}",
+                 interval_ms p50={:.2} p99={:.2} max={:.2} frames={frames} stalls>10ms={stalls}",
                 frames as f32 / secs,
                 cpu[0],
                 cpu[1],

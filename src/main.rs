@@ -38,6 +38,13 @@ fn main() -> eframe::Result<()> {
             .with_title("Order Book Viewer"),
         ..Default::default()
     };
+    // Benchmark mode: present without waiting for vsync, so the frame rate
+    // shows how fast the app can actually render.
+    let mut native_options = native_options;
+    if std::env::var_os("OPENBOOK_NO_VSYNC").is_some() {
+        native_options.wgpu_options.surface.present_mode =
+            eframe::egui_wgpu::wgpu::PresentMode::AutoNoVsync;
+    }
 
     eframe::run_native(
         "Order Book Viewer",

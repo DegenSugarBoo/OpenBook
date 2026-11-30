@@ -75,6 +75,7 @@ pub(super) struct HeatmapView {
     profile_target: Vec<(f32, f32)>,
     profile_max: f32,
     scratch_notional: Vec<f64>,
+    sprites: Option<egui::TextureHandle>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -113,6 +114,7 @@ impl HeatmapView {
             profile_target: Vec::new(),
             profile_max: 0.0,
             scratch_notional: Vec::new(),
+            sprites: None,
         }
     }
 
@@ -632,10 +634,27 @@ impl HeatmapView {
             .1;
         let reference = reference.max(1.0);
 
+        // Bubbles are sprites: one textured quad for the disc and one for the
+        // outline, cut from a small pre-rendered atlas. Tessellating real circles
+        // cost hundreds of vertices per bubble every frame.
+        let tex = self
+            .sprites
+            .get_or_insert_with(|| {
+                painter.ctx().load_texture(
+                    "bubble_sprites",
+                    sprite_atlas(),
+                    egui::TextureOptions::LINEAR
+                        .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+                )
+            })
+            .id();
+        let mut mesh = egui::Mesh::with_texture(tex);
+        let mut labels: Vec<(Pos2, f64, f32)> = Vec::new();
+
         // Merge consecutive same-side prints that land on the same spot.
         let mut drawn = 0;
         let mut acc: Option<(Pos2, f64, bool, f64)> = None; // pos, notional, is_buy, newest ts
-        let flush = |acc: Option<(Pos2, f64, bool, f64)>, drawn: &mut usize| {
+        let mut flush = |acc: Option<(Pos2, f64, bool, f64)>, drawn: &mut usize| {
             let Some((pos, notional, is_buy, ts)) = acc else {
                 return;
             };
@@ -652,19 +671,13 @@ impl HeatmapView {
             }
             let base = if is_buy { BUY } else { SELL };
             let fill = base.gamma_multiply(if r > 10.0 { 0.42 } else { 0.62 });
-            painter.circle_filled(pos, r, fill);
+            let rect = Rect::from_center_size(pos, vec2(2.0 * r, 2.0 * r));
+            mesh.add_rect_with_uv(rect, sprite_uv(SPRITE_DISC), fill);
             if r > 3.5 {
-                painter.circle_stroke(pos, r, Stroke::new(1.0_f32, base.gamma_multiply(0.9)));
+                mesh.add_rect_with_uv(rect, sprite_uv(ring_cell(r)), base.gamma_multiply(0.9));
             }
             if r >= 14.0 {
-                let galley = painter.layout_no_wrap(
-                    compact_notional(notional),
-                    FontId::monospace(9.0),
-                    Color32::from_rgb(240, 244, 248),
-                );
-                if galley.size().x < r * 1.9 {
-                    painter.galley(pos - galley.size() / 2.0, galley, Color32::WHITE);
-                }
+                labels.push((pos, notional, r));
             }
         };
         for &(ts, price, qty, is_buy) in visible {
@@ -687,6 +700,17 @@ impl HeatmapView {
             }
         }
         flush(acc, &mut drawn);
+        painter.add(egui::Shape::mesh(mesh));
+        for (pos, notional, r) in labels {
+            let galley = painter.layout_no_wrap(
+                compact_notional(notional),
+                FontId::monospace(9.0),
+                Color32::from_rgb(240, 244, 248),
+            );
+            if galley.size().x < r * 1.9 {
+                painter.galley(pos - galley.size() / 2.0, galley, Color32::WHITE);
+            }
+        }
     }
 
     /// Current book as horizontal bars beside the live edge. Bars ease toward the
@@ -982,6 +1006,56 @@ fn draw_grid(painter: &egui::Painter, map: &Mapping, price_step: f64, time_step:
 /// Best bid / best ask over time as step lines, extended live to "now".
 /// Forced liquidations as triangles: a liquidated long (forced sell) points
 /// down, a liquidated short points up. Area grows with notional.
+/// Sprite atlas: cell 0 is an anti-aliased disc, cells 1.. are rings of
+/// decreasing relative thickness (so outlines stay ~1 pt at any radius).
+const SPRITE_CELL: usize = 128;
+const SPRITE_DISC: usize = 0;
+const RING_FRACTIONS: [f32; 4] = [0.22, 0.13, 0.08, 0.05];
+
+fn sprite_atlas() -> egui::ColorImage {
+    let cells = 1 + RING_FRACTIONS.len();
+    let (w, h) = (SPRITE_CELL * cells, SPRITE_CELL);
+    let mut px = vec![Color32::TRANSPARENT; w * h];
+    let c = SPRITE_CELL as f32 / 2.0;
+    let radius = c - 1.0;
+    for cell in 0..cells {
+        for y in 0..h {
+            for x in 0..SPRITE_CELL {
+                let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
+                // Coverage of a 1.5 px anti-aliased edge.
+                let outer = ((radius - d) / 1.5 + 0.5).clamp(0.0, 1.0);
+                let a = if cell == 0 {
+                    outer
+                } else {
+                    let inner_r = radius * (1.0 - RING_FRACTIONS[cell - 1]);
+                    outer * ((d - inner_r) / 1.5 + 0.5).clamp(0.0, 1.0)
+                };
+                let v = (a * 255.0).round() as u8;
+                px[y * w + cell * SPRITE_CELL + x] = Color32::from_rgba_premultiplied(v, v, v, v);
+            }
+        }
+    }
+    egui::ColorImage::new([w, h], px)
+}
+
+fn sprite_uv(cell: usize) -> Rect {
+    let cells = (1 + RING_FRACTIONS.len()) as f32;
+    Rect::from_min_max(
+        pos2(cell as f32 / cells, 0.0),
+        pos2((cell + 1) as f32 / cells, 1.0),
+    )
+}
+
+/// Ring cell whose stroke is closest to 1 pt at radius `r`.
+pub(super) fn ring_cell(r: f32) -> usize {
+    let want = 1.0 / r.max(1.0);
+    1 + RING_FRACTIONS
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - want).abs().total_cmp(&(b.1 - want).abs()))
+        .map_or(0, |(i, _)| i)
+}
+
 fn draw_liquidations(painter: &egui::Painter, map: &Mapping, state: &StateSnapshot) {
     const LONG_LIQ: Color32 = Color32::from_rgb(232, 121, 249);
     const SHORT_LIQ: Color32 = Color32::from_rgb(56, 189, 248);

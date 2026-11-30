@@ -1606,3 +1606,7 @@ impl SharedState {
 #[cfg(test)]
 #[path = "../tests/unit/ui_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/frame_bench.rs"]
+mod frame_bench;

@@ -50,6 +50,7 @@ OPENBOOK_FRAME_STATS=1 cargo run --release
 - The app holds **60.0 fps** continuously while live. In 200 s there was one 33 ms interval, i.e. one dropped frame out of about 12,000.
 - CPU per frame starts near 3.1 ms on an empty history and levels off at about 4.2 ms once the 3-minute window is full.
 - At 60 Hz the frame budget is 16.7 ms, so p99 uses about a third of it.
+- **These vsync figures overstate the work.** Under vsync, `cpu_ms` also counts time spent waiting for the next drawable, and the chip throttles down between frames. Uncapped (section 3), the same build does about 1.2 ms of real work per frame.
 
 ### Memory and process CPU, old vs new
 
@@ -83,7 +84,55 @@ Within the panes, these four costs are all small and similar to each other:
 
 A fix that came out of profiling: the ladder used to aggregate the **entire** book (thousands of levels, in a BTreeMap) on every frame. It now makes one linear pass over the best-first snapshot and stops after the visible rows. That cut per-frame CPU from 3.56 ms to 3.09 ms at the same history length.
 
-## 3. Network and API weight
+## 3. How fast can it go? Uncapped frame rate
+
+Vsync hides the real ceiling, so there are two more measurements.
+
+### Headless whole-UI benchmark (repeatable, no window)
+
+```
+cargo test --release frame_bench -- --ignored --nocapture
+```
+
+- It drives a synthetic busy market through the real ingest code: 1,000 levels per side, ~60 prints/s with sweeps, and 180 s of history.
+- It renders every pane at 1200×800 points, 2× pixel density, with new data every 6 frames.
+- It times UI code and tessellation separately.
+
+| | Before (circle bubbles) | After (sprite bubbles) |
+|---|---:|---:|
+| UI code (all panes) | 0.26 ms | 0.21 ms |
+| Tessellation | 2.36 ms | **0.14 ms** |
+| Frame total, mean | 2.64 ms | **0.36 ms** (7.3×) |
+| Frame total, p99 | 3.32 ms | 0.67 ms |
+| Vertices per frame | 314,000 | **45,000** |
+| CPU-only ceiling, mean | ~380 fps | **~2,750 fps** |
+
+The vertex breakdown made the problem obvious: the heatmap produced 297k of the 314k vertices, and almost all of those came from trade bubbles. Each circle and its outline was tessellated from scratch every frame, at retina resolution, for up to 5,000 bubbles.
+
+Bubbles are now sprites. A 640×128 atlas holds one anti-aliased disc and four rings of different thickness, and it is built once. Each bubble is one or two textured quads (4–8 vertices). The ring cell is picked so the outline stays about 1 pt wide at any radius. The result looks the same.
+
+### Live, uncapped
+
+```
+OPENBOOK_NO_VSYNC=1 OPENBOOK_FRAME_STATS=1 ./target/release/cli_ob
+```
+
+This is the real window on live BTCUSDT for 200 s, including wgpu paint and upload.
+
+| | Before | After |
+|---|---:|---:|
+| Average fps | ~350 | **~440** |
+| CPU per frame, p50 | 1.35 ms | 1.2 ms |
+| Frame interval p99 | 16–19 ms | **4–6 ms** |
+| Frames over 10 ms, per 10 s | 140–230 | **10–30** |
+
+The median frame interval stays at a flat 2.11 ms (~470 fps) even though the CPU work is about 1.2 ms. That floor appears to be the macOS presentation path, not this app.
+
+What this means for displays: 120 Hz and 144 Hz have plenty of headroom, and 240 Hz fits too. At 60 Hz, process CPU stays about the same (~34%), because it is mostly fixed egui, wgpu, Metal and compositor overhead per frame, not our drawing.
+
+Uncapped numbers are noisy if other windows cover the app: macOS stops rendering hidden windows. The headless benchmark is the repeatable one.
+
+## 4. Network and API weight
 
 - **WebSocket**
   - `/public/stream` carries depth.
@@ -102,6 +151,12 @@ A fix that came out of profiling: the ladder used to aggregate the **entire** bo
 ```bash
 # heatmap microbenchmark
 cargo test --release heatmap_ring::bench -- --ignored --nocapture
+
+# whole-UI frame benchmark (headless)
+cargo test --release frame_bench -- --ignored --nocapture
+
+# uncapped live frame rate
+OPENBOOK_NO_VSYNC=1 OPENBOOK_FRAME_STATS=1 ./target/release/cli_ob
 
 # live frame stats
 OPENBOOK_FRAME_STATS=1 ./target/release/cli_ob

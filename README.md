@@ -148,6 +148,7 @@ These figures are from an Apple M4 on live BTCUSDT. Full method and numbers are 
 | | |
 |---|---|
 | Frame rate while live | 60 fps, one dropped frame in 200 s |
+| Uncapped frame rate | ~440 fps live; whole-UI CPU 0.36 ms per frame (headless) |
 | CPU per frame | 4.2 ms p50, 5.3 ms p99 |
 | Heatmap zoom frame | 0.021 ms, was 6.9 ms |
 | Memory | ~200 MB, flat; was ~700 MB and growing |
@@ -157,6 +158,8 @@ Measure it yourself:
 ```bash
 OPENBOOK_FRAME_STATS=1 cargo run --release                  # live frame stats every 10 s
 cargo test --release heatmap_ring::bench -- --ignored --nocapture   # renderer microbenchmark
+cargo test --release frame_bench -- --ignored --nocapture          # whole-UI frame benchmark
+OPENBOOK_NO_VSYNC=1 OPENBOOK_FRAME_STATS=1 cargo run --release     # uncapped fps
 ```
 
 ## Development
