@@ -125,9 +125,8 @@ impl BinanceBook {
     fn levels(&self, raw: &[[String; 2]]) -> Vec<Level> {
         raw.iter()
             .filter_map(|[p, q]| {
-                let p = p.parse::<f64>().ok().filter(|v| v.is_finite())?;
-                let q = q.parse::<f64>().ok().filter(|v| v.is_finite())?;
-                Some((p, self.instrument.base_qty(p, q)))
+                let p = super::num(p)?;
+                Some((p, self.instrument.base_qty(p, super::num(q)?)))
             })
             .collect()
     }

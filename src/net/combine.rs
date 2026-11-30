@@ -6,7 +6,7 @@
 //! venue's own bucketed book in [`SharedState::sources`]. The UI can then show
 //! the cumulative book and each venue's share of it side by side.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -131,6 +131,39 @@ struct Read {
     clock_offset: i64,
 }
 
+/// Items pushed since `seen` (a running total), oldest first; `seen` catches up.
+fn fresh<T: Clone>(items: &VecDeque<T>, total: u64, seen: &mut u64) -> Vec<T> {
+    let new = (total.saturating_sub(*seen) as usize).min(items.len());
+    *seen = total;
+    items.iter().skip(items.len() - new).cloned().collect()
+}
+
+/// Per-venue books for the UI; `levels: false` publishes status only.
+fn source_books(sources: &[Source], reads: &[Read], levels: bool) -> Vec<SourceBook> {
+    let side = |l: &Vec<Level>| {
+        if levels {
+            Arc::new(l.clone())
+        } else {
+            Arc::default()
+        }
+    };
+    sources
+        .iter()
+        .zip(reads)
+        .map(|(s, r)| SourceBook {
+            id: s.id.clone(),
+            live: r.live,
+            status: r.status.clone(),
+            mid: r.mid,
+            best_bid: r.best_bid,
+            best_ask: r.best_ask,
+            latency: r.latency,
+            bids: side(&r.bids),
+            asks: side(&r.asks),
+        })
+        .collect()
+}
+
 pub struct Combiner {
     id: MarketId,
     sources: Vec<Source>,
@@ -184,24 +217,12 @@ impl Combiner {
         } else {
             (Vec::new(), Vec::new())
         };
-        let th = &st.trade_history;
-        let new = (th.total.saturating_sub(src.seen_trades) as usize).min(th.trades.len());
-        let trades = th
-            .trades
-            .iter()
-            .skip(th.trades.len() - new)
-            .cloned()
-            .collect();
-        src.seen_trades = th.total;
-        let new = (st.liquidation_total.saturating_sub(src.seen_liqs) as usize)
-            .min(st.liquidations.len());
-        let liqs = st
-            .liquidations
-            .iter()
-            .skip(st.liquidations.len() - new)
-            .cloned()
-            .collect();
-        src.seen_liqs = st.liquidation_total;
+        let trades = fresh(
+            &st.trade_history.trades,
+            st.trade_history.total,
+            &mut src.seen_trades,
+        );
+        let liqs = fresh(&st.liquidations, st.liquidation_total, &mut src.seen_liqs);
         let best_bid = book.best_bid().map_or(0.0, |(p, _)| p);
         let best_ask = book.best_ask().map_or(0.0, |(p, _)| p);
         let mid = if best_bid > 0.0 && best_ask > 0.0 {
@@ -256,41 +277,11 @@ impl Combiner {
             }));
             // Books were bucketed on the old tick; take them again next pass,
             // but publish who is connected so the UI can list the venues.
-            return self
-                .sources
-                .iter()
-                .zip(&reads)
-                .map(|(s, r)| SourceBook {
-                    id: s.id.clone(),
-                    live: r.live,
-                    status: r.status.clone(),
-                    mid: r.mid,
-                    best_bid: r.best_bid,
-                    best_ask: r.best_ask,
-                    latency: r.latency,
-                    bids: Arc::default(),
-                    asks: Arc::default(),
-                })
-                .collect();
+            return source_books(&self.sources, &reads, false);
         }
 
         let n_live = reads.iter().filter(|r| r.live).count();
-        let books: Vec<SourceBook> = self
-            .sources
-            .iter()
-            .zip(&reads)
-            .map(|(s, r)| SourceBook {
-                id: s.id.clone(),
-                live: r.live,
-                status: r.status.clone(),
-                mid: r.mid,
-                best_bid: r.best_bid,
-                best_ask: r.best_ask,
-                latency: r.latency,
-                bids: Arc::new(r.bids.clone()),
-                asks: Arc::new(r.asks.clone()),
-            })
-            .collect();
+        let books = source_books(&self.sources, &reads, true);
         if self.tick > 0.0 && n_live > 0 {
             let bids = sum_side(reads.iter().map(|r| r.bids.as_slice()), self.tick);
             let asks = sum_side(reads.iter().map(|r| r.asks.as_slice()), self.tick);

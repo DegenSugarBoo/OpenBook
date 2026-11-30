@@ -16,7 +16,7 @@ fn upd(first: u64, last: u64, prev: u64) -> WsDepthUpdate {
 }
 
 fn synced(snapshot: u64, bridge: DepthIds) -> DepthSync {
-    let mut s = DepthSync::new();
+    let mut s = DepthSync::with_rule(SeqRule::PrevId);
     s.on_snapshot(snapshot);
     assert_eq!(s.on_ids(bridge), SyncAction::Apply);
     s
@@ -24,7 +24,7 @@ fn synced(snapshot: u64, bridge: DepthIds) -> DepthSync {
 
 #[test]
 fn buffers_until_snapshot() {
-    let mut s = DepthSync::new();
+    let mut s = DepthSync::with_rule(SeqRule::PrevId);
     assert_eq!(s.on_ids(ev(1, 5, 0)), SyncAction::Buffered);
     assert_eq!(s.on_ids(ev(6, 9, 5)), SyncAction::Buffered);
     assert!(!s.is_live());
@@ -33,7 +33,7 @@ fn buffers_until_snapshot() {
 
 #[test]
 fn bridge_event_covers_snapshot_id() {
-    let mut s = DepthSync::new();
+    let mut s = DepthSync::with_rule(SeqRule::PrevId);
     s.on_snapshot(100);
     assert_eq!(s.on_ids(ev(90, 99, 89)), SyncAction::Skip);
     assert_eq!(s.on_ids(ev(95, 105, 94)), SyncAction::Apply);
@@ -45,22 +45,22 @@ fn bridge_event_covers_snapshot_id() {
 #[test]
 fn bridge_boundaries_are_inclusive() {
     // U == lastUpdateId
-    let mut s = DepthSync::new();
+    let mut s = DepthSync::with_rule(SeqRule::PrevId);
     s.on_snapshot(100);
     assert_eq!(s.on_ids(ev(100, 104, 99)), SyncAction::Apply);
     // u == lastUpdateId
-    let mut s = DepthSync::new();
+    let mut s = DepthSync::with_rule(SeqRule::PrevId);
     s.on_snapshot(100);
     assert_eq!(s.on_ids(ev(96, 100, 95)), SyncAction::Apply);
     // single-id event exactly at the snapshot
-    let mut s = DepthSync::new();
+    let mut s = DepthSync::with_rule(SeqRule::PrevId);
     s.on_snapshot(100);
     assert_eq!(s.on_ids(ev(100, 100, 99)), SyncAction::Apply);
 }
 
 #[test]
 fn event_ending_below_snapshot_is_dropped() {
-    let mut s = DepthSync::new();
+    let mut s = DepthSync::with_rule(SeqRule::PrevId);
     s.on_snapshot(100);
     assert_eq!(s.on_ids(ev(90, 99, 89)), SyncAction::Skip);
     assert_eq!(s.on_ids(ev(50, 60, 49)), SyncAction::Skip);
@@ -69,7 +69,7 @@ fn event_ending_below_snapshot_is_dropped() {
 
 #[test]
 fn stale_snapshot_reports_gap() {
-    let mut s = DepthSync::new();
+    let mut s = DepthSync::with_rule(SeqRule::PrevId);
     s.on_snapshot(100);
     // first surviving event starts after the snapshot: events 101..=109 lost
     assert_eq!(s.on_ids(ev(110, 115, 109)), SyncAction::Gap);
@@ -78,7 +78,7 @@ fn stale_snapshot_reports_gap() {
 
 #[test]
 fn stale_snapshot_recovers_after_new_snapshot() {
-    let mut s = DepthSync::new();
+    let mut s = DepthSync::with_rule(SeqRule::PrevId);
     s.on_snapshot(100);
     assert_eq!(s.on_ids(ev(110, 115, 109)), SyncAction::Gap);
     s.reset();
@@ -153,7 +153,7 @@ fn replaying_a_buffer_after_snapshot() {
         ev(109, 112, 108),
         ev(113, 120, 112),
     ];
-    let mut s = DepthSync::new();
+    let mut s = DepthSync::with_rule(SeqRule::PrevId);
     for e in buffered {
         assert_eq!(s.on_ids(e), SyncAction::Buffered);
     }
@@ -174,7 +174,7 @@ fn replaying_a_buffer_after_snapshot() {
 
 #[test]
 fn works_through_ws_depth_update() {
-    let mut s = DepthSync::new();
+    let mut s = DepthSync::with_rule(SeqRule::PrevId);
     s.on_snapshot(10);
     assert_eq!(s.on_event(&upd(8, 12, 7)), SyncAction::Apply);
     assert_eq!(s.on_event(&upd(13, 14, 12)), SyncAction::Apply);

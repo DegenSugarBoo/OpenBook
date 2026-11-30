@@ -74,17 +74,7 @@ pub struct DepthSync {
     rule: SeqRule,
 }
 
-impl Default for DepthSync {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl DepthSync {
-    pub fn new() -> Self {
-        Self::with_rule(SeqRule::PrevId)
-    }
-
     pub fn with_rule(rule: SeqRule) -> Self {
         Self {
             phase: SyncPhase::AwaitSnapshot,
@@ -92,7 +82,6 @@ impl DepthSync {
         }
     }
 
-    #[allow(dead_code)]
     pub fn phase(&self) -> SyncPhase {
         self.phase
     }
@@ -101,8 +90,8 @@ impl DepthSync {
         matches!(self.phase, SyncPhase::Live { .. })
     }
 
-    #[allow(dead_code)]
     /// Final update id of the last applied event, once live.
+    #[cfg(test)]
     pub fn last_u(&self) -> Option<u64> {
         match self.phase {
             SyncPhase::Live { last_u } => Some(last_u),
