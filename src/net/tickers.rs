@@ -9,13 +9,12 @@ use tokio::time::{sleep, sleep_until, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::binance::{self, RestTicker24hr, TickerRow};
-use super::{backoff_ms, jitter, lock, OnData, Shutdown, Wake};
+use super::{backoff_ms, jitter, lock, OnData, Shutdown, Wake, HEALTHY_AFTER};
 use crate::models::*;
 
 /// `!miniTicker@arr` ticks every second; this long without a frame is dead.
 const STALE_AFTER: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const HEALTHY_AFTER: Duration = Duration::from_secs(10);
 
 /// Build the picker catalog (USDT perpetuals in TRADING status).
 pub fn catalog_from_info(info: &ExchangeInfoResponse) -> Vec<SymbolCatalogEntry> {
