@@ -4,6 +4,18 @@ use super::{
 };
 use ordered_float::OrderedFloat;
 
+fn trade(timestamp_ms: u64, received_at_ms: u64, price: f64, quantity: f64, is_buy: bool) -> Trade {
+    Trade {
+        timestamp_ms,
+        received_at_ms,
+        price,
+        quantity,
+        is_buy,
+        first_id: 0,
+        last_id: 0,
+    }
+}
+
 fn assert_close(left: f64, right: f64, tol: f64) {
     assert!(
         (left - right).abs() <= tol,
@@ -49,19 +61,7 @@ fn estimate_market_impact_sell_partial_when_book_is_thin() {
 fn estimate_market_impact_zero_notional_returns_default() {
     let book = OrderBook::new();
     let impact = book.estimate_market_impact(0.0, true, 100.0);
-    assert_eq!(
-        impact,
-        MarketImpact {
-            avg_fill_price: 0.0,
-            worst_fill_price: 0.0,
-            slippage_bps: 0.0,
-            slippage_pct: 0.0,
-            levels_consumed: 0,
-            total_qty_filled: 0.0,
-            total_notional: 0.0,
-            fully_filled: false,
-        }
-    );
+    assert_eq!(impact, MarketImpact::default());
 }
 
 #[test]
@@ -73,24 +73,12 @@ fn rolling_tps_returns_zero_for_empty_history() {
 #[test]
 fn rolling_tps_returns_zero_when_all_trades_are_older_than_window() {
     let mut history = TradeHistory::new(300_000);
-    history.trades.push_back(Trade {
-        first_id: 0,
-        last_id: 0,
-        timestamp_ms: 89_000,
-        received_at_ms: 89_000,
-        price: 100.0,
-        quantity: 1.0,
-        is_buy: true,
-    });
-    history.trades.push_back(Trade {
-        first_id: 0,
-        last_id: 0,
-        timestamp_ms: 89_500,
-        received_at_ms: 89_500,
-        price: 100.0,
-        quantity: 1.0,
-        is_buy: false,
-    });
+    history
+        .trades
+        .push_back(trade(89_000, 89_000, 100.0, 1.0, true));
+    history
+        .trades
+        .push_back(trade(89_500, 89_500, 100.0, 1.0, false));
 
     assert_eq!(history.rolling_tps(100_000, 10_000), 0.0);
 }
@@ -98,42 +86,18 @@ fn rolling_tps_returns_zero_when_all_trades_are_older_than_window() {
 #[test]
 fn rolling_tps_counts_only_trades_inside_window() {
     let mut history = TradeHistory::new(300_000);
-    history.trades.push_back(Trade {
-        first_id: 0,
-        last_id: 0,
-        timestamp_ms: 89_999,
-        received_at_ms: 89_999,
-        price: 100.0,
-        quantity: 1.0,
-        is_buy: true,
-    });
-    history.trades.push_back(Trade {
-        first_id: 0,
-        last_id: 0,
-        timestamp_ms: 90_000,
-        received_at_ms: 90_000,
-        price: 101.0,
-        quantity: 2.0,
-        is_buy: false,
-    });
-    history.trades.push_back(Trade {
-        first_id: 0,
-        last_id: 0,
-        timestamp_ms: 95_000,
-        received_at_ms: 95_000,
-        price: 102.0,
-        quantity: 1.0,
-        is_buy: true,
-    });
-    history.trades.push_back(Trade {
-        first_id: 0,
-        last_id: 0,
-        timestamp_ms: 99_500,
-        received_at_ms: 99_500,
-        price: 103.0,
-        quantity: 3.0,
-        is_buy: false,
-    });
+    history
+        .trades
+        .push_back(trade(89_999, 89_999, 100.0, 1.0, true));
+    history
+        .trades
+        .push_back(trade(90_000, 90_000, 101.0, 2.0, false));
+    history
+        .trades
+        .push_back(trade(95_000, 95_000, 102.0, 1.0, true));
+    history
+        .trades
+        .push_back(trade(99_500, 99_500, 103.0, 3.0, false));
 
     let tps = history.rolling_tps(100_000, 10_000);
     assert_close(tps, 0.3, 1e-12);
@@ -142,15 +106,9 @@ fn rolling_tps_counts_only_trades_inside_window() {
 #[test]
 fn rolling_tps_includes_trade_at_exact_cutoff() {
     let mut history = TradeHistory::new(300_000);
-    history.trades.push_back(Trade {
-        first_id: 0,
-        last_id: 0,
-        timestamp_ms: 90_000,
-        received_at_ms: 90_000,
-        price: 100.0,
-        quantity: 1.0,
-        is_buy: true,
-    });
+    history
+        .trades
+        .push_back(trade(90_000, 90_000, 100.0, 1.0, true));
 
     let tps = history.rolling_tps(100_000, 10_000);
     assert_close(tps, 0.1, 1e-12);
@@ -160,15 +118,9 @@ fn rolling_tps_includes_trade_at_exact_cutoff() {
 fn rolling_tps_handles_dense_burst_with_decimal_result() {
     let mut history = TradeHistory::new(300_000);
     for i in 0..37_u64 {
-        history.trades.push_back(Trade {
-            first_id: 0,
-            last_id: 0,
-            timestamp_ms: 90_000 + i,
-            received_at_ms: 90_000 + i,
-            price: 100.0,
-            quantity: 1.0,
-            is_buy: i % 2 == 0,
-        });
+        history
+            .trades
+            .push_back(trade(90_000 + i, 90_000 + i, 100.0, 1.0, i % 2 == 0));
     }
 
     let tps = history.rolling_tps(100_000, 10_000);
@@ -177,12 +129,7 @@ fn rolling_tps_handles_dense_burst_with_decimal_result() {
 
 fn book_with(bids: &[(f64, f64)], asks: &[(f64, f64)]) -> OrderBook {
     let mut book = OrderBook::new();
-    for &(p, q) in bids {
-        book.bids.insert(OrderedFloat(p), q);
-    }
-    for &(p, q) in asks {
-        book.asks.insert(OrderedFloat(p), q);
-    }
+    book.replace(bids, asks);
     book
 }
 
@@ -397,33 +344,15 @@ fn depth_column_history_memory_is_bounded() {
 #[test]
 fn trade_history_prunes_without_new_trades() {
     let mut history = TradeHistory::new(HISTORY_MAX_AGE_MS);
-    history.trades.push_back(Trade {
-        first_id: 0,
-        last_id: 0,
-        timestamp_ms: 1_000,
-        received_at_ms: 1_000,
-        price: 100.0,
-        quantity: 1.0,
-        is_buy: true,
-    });
-    history.trades.push_back(Trade {
-        first_id: 0,
-        last_id: 0,
-        timestamp_ms: 2_000,
-        received_at_ms: 2_000,
-        price: 101.0,
-        quantity: 1.0,
-        is_buy: false,
-    });
-    history.trades.push_back(Trade {
-        first_id: 0,
-        last_id: 0,
-        timestamp_ms: 310_000,
-        received_at_ms: 310_000,
-        price: 102.0,
-        quantity: 1.0,
-        is_buy: true,
-    });
+    history
+        .trades
+        .push_back(trade(1_000, 1_000, 100.0, 1.0, true));
+    history
+        .trades
+        .push_back(trade(2_000, 2_000, 101.0, 1.0, false));
+    history
+        .trades
+        .push_back(trade(310_000, 310_000, 102.0, 1.0, true));
 
     let removed = history.prune_now(400_000);
 
@@ -438,24 +367,13 @@ fn trade_history_prunes_without_new_trades() {
 #[test]
 fn trade_history_uses_received_at_for_retention() {
     let mut history = TradeHistory::new(HISTORY_MAX_AGE_MS);
-    history.trades.push_back(Trade {
-        first_id: 0,
-        last_id: 0,
-        timestamp_ms: 399_000,  // recent exchange timestamp
-        received_at_ms: 90_000, // stale local timestamp
-        price: 101.0,
-        quantity: 1.0,
-        is_buy: false,
-    });
-    history.trades.push_back(Trade {
-        first_id: 0,
-        last_id: 0,
-        timestamp_ms: 1_000,     // old exchange timestamp
-        received_at_ms: 350_000, // recent local timestamp
-        price: 100.0,
-        quantity: 1.0,
-        is_buy: true,
-    });
+    // Recent exchange time but stale local receipt, then the reverse.
+    history
+        .trades
+        .push_back(trade(399_000, 90_000, 101.0, 1.0, false));
+    history
+        .trades
+        .push_back(trade(1_000, 350_000, 100.0, 1.0, true));
 
     let removed = history.prune_now(400_000);
 

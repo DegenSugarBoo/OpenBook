@@ -1,5 +1,4 @@
 use super::*;
-use ordered_float::OrderedFloat;
 
 fn close(a: f64, b: f64) {
     assert!((a - b).abs() < 1e-6, "left={a} right={b}");
@@ -7,12 +6,7 @@ fn close(a: f64, b: f64) {
 
 fn book(bids: &[(f64, f64)], asks: &[(f64, f64)]) -> OrderBook {
     let mut b = OrderBook::new();
-    for (p, q) in bids {
-        b.bids.insert(OrderedFloat(*p), *q);
-    }
-    for (p, q) in asks {
-        b.asks.insert(OrderedFloat(*p), *q);
-    }
+    b.replace(bids, asks);
     b
 }
 

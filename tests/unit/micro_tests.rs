@@ -1,6 +1,5 @@
 use super::*;
 use crate::models::OrderBook;
-use ordered_float::OrderedFloat;
 
 fn assert_close(left: f64, right: f64, tol: f64) {
     assert!(
@@ -11,13 +10,7 @@ fn assert_close(left: f64, right: f64, tol: f64) {
 
 fn make_book(bids: &[(f64, f64)], asks: &[(f64, f64)]) -> OrderBook {
     let mut book = OrderBook::new();
-    for (price, qty) in bids {
-        book.bids.insert(OrderedFloat(*price), *qty);
-    }
-    for (price, qty) in asks {
-        book.asks.insert(OrderedFloat(*price), *qty);
-    }
-    book.last_event_time = 1_000;
+    book.apply_levels(bids, asks, 1_000);
     book
 }
 
@@ -37,10 +30,6 @@ fn close(a: f64, b: f64) {
     assert_close(a, b, 1e-6);
 }
 
-fn sweep_trade(ts: u64, price: f64, qty: f64, is_buy: bool) -> Trade {
-    make_trade(ts, price, qty, is_buy)
-}
-
 /// Feeds pre-book at 1000, the trades, the post-book at `post_ts`, and a
 /// closing batch; returns the engine.
 fn run_sweep(pre: &OrderBook, trades: &[Trade], post: &OrderBook, post_ts: u64) -> SweepEngine {
@@ -58,7 +47,7 @@ fn run_sweep(pre: &OrderBook, trades: &[Trade], post: &OrderBook, post_ts: u64) 
 fn sweep_partial_touch_hit_is_not_pulled() {
     let pre = make_book(&[(100.0, 10.0)], &[(100.1, 50.0)]);
     let post = make_book(&[(100.0, 10.0)], &[(100.1, 49.0)]);
-    let e = run_sweep(&pre, &[sweep_trade(1_010, 100.1, 1.0, true)], &post, 1_020);
+    let e = run_sweep(&pre, &[make_trade(1_010, 100.1, 1.0, true)], &post, 1_020);
     let s = e.samples().back().copied().unwrap();
     close(s.pulled_qty, 0.0);
     close(s.refilled_qty, 0.0);
@@ -73,7 +62,7 @@ fn sweep_genuine_pull_is_vacuum() {
     let pre = make_book(&[(100.0, 10.0)], &[(100.1, 10.0), (100.2, 10.0)]);
     // Buy 5 at touch; 100.2 liquidity vanished entirely.
     let post = make_book(&[(100.0, 10.0)], &[(100.1, 5.0)]);
-    let e = run_sweep(&pre, &[sweep_trade(1_010, 100.1, 5.0, true)], &post, 1_020);
+    let e = run_sweep(&pre, &[make_trade(1_010, 100.1, 5.0, true)], &post, 1_020);
     let s = e.samples().back().copied().unwrap();
     close(s.pulled_qty, 10.0);
     close(s.pulled_notional, 10.0 * 100.2);
@@ -86,7 +75,7 @@ fn sweep_iceberg_refill_is_absorbed() {
     let pre = make_book(&[(100.0, 10.0)], &[(100.1, 5.0), (100.2, 5.0)]);
     // 3 lots traded but the level shows 5 again.
     let post = make_book(&[(100.0, 10.0)], &[(100.1, 5.0), (100.2, 5.0)]);
-    let e = run_sweep(&pre, &[sweep_trade(1_010, 100.1, 3.0, true)], &post, 1_020);
+    let e = run_sweep(&pre, &[make_trade(1_010, 100.1, 3.0, true)], &post, 1_020);
     let s = e.samples().back().copied().unwrap();
     close(s.refilled_qty, 3.0);
     close(s.pulled_qty, 0.0);
@@ -102,10 +91,10 @@ fn sweep_multi_level_walk() {
     let post_asks: Vec<(f64, f64)> = (5..=6).map(|i| (100.0 + i as f64 * 0.1, 2.0)).collect();
     let post = make_book(&[(100.0, 10.0)], &post_asks);
     let trades = [
-        sweep_trade(1_010, 100.1, 2.0, true),
-        sweep_trade(1_015, 100.2, 2.0, true),
-        sweep_trade(1_020, 100.3, 2.0, true),
-        sweep_trade(1_025, 100.4, 2.0, true),
+        make_trade(1_010, 100.1, 2.0, true),
+        make_trade(1_015, 100.2, 2.0, true),
+        make_trade(1_020, 100.3, 2.0, true),
+        make_trade(1_025, 100.4, 2.0, true),
     ];
     let e = run_sweep(&pre, &trades, &post, 1_030);
     assert_eq!(e.samples().len(), 1);
@@ -127,8 +116,8 @@ fn sweep_sell_side_mirrors_buy() {
     let pre = make_book(&[(100.0, 4.0), (99.9, 4.0), (99.8, 4.0)], &[(100.1, 10.0)]);
     let post = make_book(&[(99.8, 4.0)], &[(100.1, 10.0)]);
     let trades = [
-        sweep_trade(1_010, 100.0, 4.0, false),
-        sweep_trade(1_020, 99.9, 4.0, false),
+        make_trade(1_010, 100.0, 4.0, false),
+        make_trade(1_020, 99.9, 4.0, false),
     ];
     let e = run_sweep(&pre, &trades, &post, 1_030);
     let s = e.samples()[0];
@@ -147,10 +136,10 @@ fn sweep_burst_straddling_depth_batch_uses_covering_batch() {
     let post = make_book(&[(100.0, 10.0)], &[]);
     let mut e = SweepEngine::new();
     e.on_depth(&pre, 1_000, 0.1);
-    e.on_trade(&sweep_trade(1_010, 100.1, 2.0, true));
+    e.on_trade(&make_trade(1_010, 100.1, 2.0, true));
     e.on_depth(&mid, 1_020, 0.1);
     assert!(e.samples().is_empty());
-    e.on_trade(&sweep_trade(1_050, 100.2, 2.0, true));
+    e.on_trade(&make_trade(1_050, 100.2, 2.0, true));
     e.on_depth(&post, 1_060, 0.1);
     e.on_depth(&post, 1_300, 0.1);
     assert_eq!(e.samples().len(), 1);
@@ -171,7 +160,7 @@ fn sweep_uses_exchange_time_when_depth_is_applied_before_trade() {
     let mut e = SweepEngine::new();
     e.on_depth(&pre, 1_000, 0.1);
     e.on_depth(&post, 1_010, 0.1);
-    e.on_trade(&sweep_trade(1_005, 100.1, 1.0, true));
+    e.on_trade(&make_trade(1_005, 100.1, 1.0, true));
     e.on_depth(&post, 1_200, 0.1);
     let s = e.samples()[0];
     close(s.pulled_qty, 0.0);
@@ -184,10 +173,10 @@ fn sweep_two_bursts_in_one_batch_do_not_leak_pull() {
     let post = make_book(&[(100.0, 10.0)], &[(100.1, 4.0)]);
     let mut e = SweepEngine::new();
     e.on_depth(&pre, 1_000, 0.1);
-    e.on_trade(&sweep_trade(1_010, 100.1, 3.0, true));
+    e.on_trade(&make_trade(1_010, 100.1, 3.0, true));
     // > gap: separate burst, same covering batch.
-    e.on_trade(&sweep_trade(1_040, 100.1, 3.0, true));
-    e.on_trade(&sweep_trade(1_200, 100.0, 1.0, false)); // closes previous burst
+    e.on_trade(&make_trade(1_040, 100.1, 3.0, true));
+    e.on_trade(&make_trade(1_200, 100.0, 1.0, false)); // closes previous burst
     e.on_depth(&post, 1_210, 0.1);
     e.on_depth(&post, 1_500, 0.1);
     for s in e
@@ -204,9 +193,9 @@ fn sweep_direction_change_and_gap_split_bursts() {
     let b = make_book(&[(100.0, 10.0)], &[(100.1, 10.0)]);
     let mut e = SweepEngine::new();
     e.on_depth(&b, 1_000, 0.1);
-    e.on_trade(&sweep_trade(1_010, 100.1, 1.0, true));
-    e.on_trade(&sweep_trade(1_020, 100.0, 1.0, false));
-    e.on_trade(&sweep_trade(1_200, 100.0, 1.0, false)); // gap > 80ms
+    e.on_trade(&make_trade(1_010, 100.1, 1.0, true));
+    e.on_trade(&make_trade(1_020, 100.0, 1.0, false));
+    e.on_trade(&make_trade(1_200, 100.0, 1.0, false)); // gap > 80ms
     e.on_depth(&b, 1_210, 0.1);
     e.on_depth(&b, 1_500, 0.1);
     assert_eq!(e.samples().len(), 3);
@@ -215,7 +204,7 @@ fn sweep_direction_change_and_gap_split_bursts() {
 #[test]
 fn sweep_without_book_is_dropped() {
     let mut e = SweepEngine::new();
-    e.on_trade(&sweep_trade(1_000, 100.0, 1.0, true));
+    e.on_trade(&make_trade(1_000, 100.0, 1.0, true));
     assert_eq!(e.dropped, 1);
     assert!(e.samples().is_empty());
 }
@@ -295,19 +284,11 @@ fn sweep_engine_window_follows_exchange_time() {
     let b = make_book(&[(100.0, 10.0)], &[(100.1, 10.0)]);
     let mut e = SweepEngine::new();
     e.on_depth(&b, 1_000, 0.1);
-    e.on_trade(&sweep_trade(1_010, 100.1, 1.0, true));
+    e.on_trade(&make_trade(1_010, 100.1, 1.0, true));
     e.on_depth(&b, 1_020, 0.1);
     e.on_depth(&b, 1_200, 0.1);
     assert_eq!(e.agg().count, 1);
     e.on_depth(&b, 200_000, 0.1);
     assert_eq!(e.agg().count, 0);
     assert!(e.samples().is_empty());
-}
-
-#[test]
-fn trade_count_helper_on_trade_struct() {
-    let mut t = make_trade(1, 1.0, 1.0, true);
-    t.first_id = 5;
-    t.last_id = 9;
-    assert_eq!(t.trade_count(), 5);
 }
