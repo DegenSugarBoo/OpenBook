@@ -52,9 +52,7 @@ impl PaneKind {
 pub trait PaneRenderer {
     fn render_pane(&mut self, ui: &mut egui::Ui, pane: PaneKind);
 
-    fn tab_title(&mut self, pane: PaneKind) -> egui::WidgetText {
-        pane.title().into()
-    }
+    fn tab_title(&mut self, pane: PaneKind) -> egui::WidgetText;
 }
 
 pub struct WorkspaceBehavior<'a, R: PaneRenderer> {
@@ -142,13 +140,11 @@ fn set_linear_shares(tiles: &mut Tiles<PaneKind>, tile_id: TileId, shares: &[(Ti
 }
 
 pub fn pane_tile_map(tree: &Tree<PaneKind>) -> HashMap<PaneKind, TileId> {
-    let mut ids = HashMap::with_capacity(PaneKind::ALL.len());
-    for (tile_id, tile) in tree.tiles.iter() {
-        if let Tile::Pane(pane) = tile {
-            ids.insert(*pane, *tile_id);
-        }
-    }
-    ids
+    let panes = tree.tiles.iter().filter_map(|(id, tile)| match tile {
+        Tile::Pane(pane) => Some((*pane, *id)),
+        _ => None,
+    });
+    panes.collect()
 }
 
 pub fn ensure_all_panes(tree: &mut Tree<PaneKind>) -> HashMap<PaneKind, TileId> {
@@ -348,11 +344,11 @@ impl LayoutStoreV2 {
 }
 
 pub fn normalize_layout_profile_name(input: &str) -> String {
-    let trimmed = input.trim();
-    trimmed
+    input
+        .trim()
         .chars()
         .take(MAX_LAYOUT_PROFILE_NAME_LEN)
-        .collect::<String>()
+        .collect()
 }
 
 pub fn validate_layout_profile_name(
@@ -417,11 +413,7 @@ pub fn sanitize_layout_store(mut store: LayoutStoreV2) -> LayoutStoreV2 {
         used_names.push(candidate);
     }
 
-    let active_idx = store
-        .profiles
-        .iter()
-        .position(|profile| profile.name.eq_ignore_ascii_case(&store.active_profile))
-        .unwrap_or(0);
+    let active_idx = store.active_index();
     store.active_profile = store.profiles[active_idx].name.clone();
     store
 }
