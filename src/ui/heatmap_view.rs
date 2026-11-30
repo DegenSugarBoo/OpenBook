@@ -36,6 +36,9 @@ const BUBBLE_REF_RADIUS: f32 = 6.5;
 const BUBBLE_MAX_RADIUS: f32 = 26.0;
 const BUBBLE_POP_MS: f64 = 160.0;
 const MAX_BUBBLES: usize = 5_000;
+/// Bubble fill opacity (small and big bubbles); outlines stay near-opaque.
+const BUBBLE_FILL: f32 = 0.30;
+const BUBBLE_FILL_BIG: f32 = 0.25;
 
 const BUY: Color32 = Color32::from_rgb(64, 224, 128);
 const SELL: Color32 = Color32::from_rgb(255, 82, 96);
@@ -667,7 +670,12 @@ impl HeatmapView {
                 r *= 0.35 + 0.65 * ease_out_back(s);
             }
             let base = if is_buy { BUY } else { SELL };
-            let fill = base.gamma_multiply(if r > 10.0 { 0.42 } else { 0.62 });
+            // Light fill, strong outline: the liquidity underneath stays readable.
+            let fill = base.gamma_multiply(if r > 10.0 {
+                BUBBLE_FILL_BIG
+            } else {
+                BUBBLE_FILL
+            });
             let rect = Rect::from_center_size(pos, vec2(2.0 * r, 2.0 * r));
             mesh.add_rect_with_uv(rect, sprite_uv(SPRITE_DISC), fill);
             if r > 3.5 {
