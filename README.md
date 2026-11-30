@@ -57,6 +57,11 @@ It needs no GPU shaders or web stack. The whole UI is [egui](https://github.com/
 - **Workspace**
   - Dockable panes (`egui_tiles`) and layout profiles.
   - Symbol picker over every USDT perpetual, with live 24 h tickers.
+  - **Several markets at once**: pin any pane to a market from the `Markets ▾` menu and it stays there while the rest follow the picker. `OPENBOOK_MARKETS=btcusdt,ethusdt` opens a list at startup.
+- **Venue layer**
+  - Each venue adapter turns its own wire format and sync rules into one set of normalized events (book snapshot and delta, trade, liquidation, mark, open interest, clock).
+  - Instruments carry tick, lot and contract size, so sizes are always base units and notionals USD.
+  - The Binance adapter is tested by replaying recorded live traffic, including a check that the rebuilt book matches a later REST snapshot.
 
 ## Getting started
 
@@ -108,9 +113,12 @@ src/
 ├── net/               Binance connectivity
 │   ├── session.rs     one select! loop per connection: sockets, resync, timers, backoff
 │   ├── depth_sync.rs  pure snapshot/diff bridging state machine (unit-tested)
-│   ├── binance.rs     endpoints and typed stream decoding
+│   ├── binance.rs     endpoints, typed stream decoding, instruments
+│   ├── binance_book.rs USD-M book rules over decoded frames (no I/O, replay-tested)
 │   ├── http.rs        shared REST client: snapshot, open interest, time, exchangeInfo
 │   └── tickers.rs     symbol catalog and miniTicker feed
+├── market.rs          venues, instruments, normalized feed events, the sink into SharedState
+├── markets.rs         open markets: one feed and state per (venue, symbol)
 ├── models.rs          order book, trade and depth history, SharedState, ConnState
 ├── metrics.rs         CVD, OFI, microprice, band depth, flow, liquidations, latency
 ├── micro.rs           sweep engine: burst detection and absorbed/sweep/vacuum classification

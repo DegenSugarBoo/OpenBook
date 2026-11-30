@@ -146,6 +146,17 @@ Uncapped numbers are noisy if other windows cover the app: macOS stops rendering
   - Steady state is about 7 weight per minute, against Binance's 2,400 per minute limit.
 - **Repaint wake-up:** the network thread wakes the UI at most once every 8 ms, so the UI never polls the network.
 
+## 5. Extra markets
+
+Two builds ran side by side on live data: one on BTCUSDT alone, and one with `OPENBOOK_MARKETS=btcusdt,ethusdt,solusdt`. The second showed BTCUSDT and kept the other two feeds running in the background.
+
+| | 1 market | 3 markets |
+|---|---:|---:|
+| Established TCP connections | 4 | 8 |
+| RSS after 40 s | 173 MB | 163 MB |
+
+RSS is mostly the window, GPU buffers and fonts, and it moves by ±10 MB depending on what is drawn. Against that noise, a market that isn't on screen costs too little to see. Each one holds a 1,000–3,000-level book, 3 minutes of trades and the compact heatmap columns. A market only builds a UI snapshot while a pane shows it.
+
 ## Reproducing
 
 ```bash
