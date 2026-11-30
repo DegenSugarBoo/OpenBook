@@ -51,6 +51,10 @@ impl PaneKind {
 
 pub trait PaneRenderer {
     fn render_pane(&mut self, ui: &mut egui::Ui, pane: PaneKind);
+
+    fn tab_title(&mut self, pane: PaneKind) -> egui::WidgetText {
+        pane.title().into()
+    }
 }
 
 pub struct WorkspaceBehavior<'a, R: PaneRenderer> {
@@ -65,7 +69,7 @@ impl<R: PaneRenderer> egui_tiles::Behavior<PaneKind> for WorkspaceBehavior<'_, R
     }
 
     fn tab_title_for_pane(&mut self, pane: &PaneKind) -> egui::WidgetText {
-        pane.title().into()
+        self.renderer.tab_title(*pane)
     }
 
     fn min_size(&self) -> f32 {

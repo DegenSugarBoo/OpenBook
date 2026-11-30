@@ -1,13 +1,15 @@
+use crate::market::{MarketId, Venue};
+use crate::markets::Markets;
 use crate::models::{
     DepthSlice, MarketImpact, PickerSharedState, PickerStatus, SharedState, HISTORY_MAX_AGE_MS,
 };
+use crate::spawn_ticker_task;
 use crate::workspace::{
     build_default_tree, ensure_all_panes, migrate_legacy_prefs, migrate_v1_store,
     sanitize_layout_store, LayoutStoreV2, LegacyLayoutPrefs, LegacyLayoutStore, PaneKind,
     PaneRenderer, WorkspaceBehavior, DEFAULT_LAYOUT_PROFILE_NAME, LAYOUT_PREFS_KEY,
     LAYOUT_STORE_V1_KEY, LAYOUT_STORE_V2_KEY,
 };
-use crate::{spawn_ticker_task, spawn_ws_task};
 use eframe::egui;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicBool;
@@ -168,8 +170,11 @@ fn format_hms_millis(timestamp_ms: u64) -> String {
 }
 
 pub struct OrderBookApp {
-    shared: Arc<Mutex<SharedState>>,
-    shutdown_flag: Arc<AtomicBool>,
+    markets: Markets,
+    /// Panes pinned to a market; the rest follow the primary market.
+    pane_markets: HashMap<PaneKind, MarketId>,
+    /// Market each pane last drew, to reset its view when that changes.
+    pane_rendered: HashMap<PaneKind, MarketId>,
     picker_state: Arc<Mutex<PickerSharedState>>,
     ticker_shutdown: Arc<AtomicBool>,
     symbol_input: String,
@@ -180,7 +185,6 @@ pub struct OrderBookApp {
     picker_last_epoch: u64,
     picker_last_query: String,
     picker_filtered: Vec<PickerRow>,
-    active_symbol: String,
     impact_notional_usd: f64,
     impact_notional_input: String,
     impact_side_is_buy: bool,
@@ -211,18 +215,37 @@ pub struct OrderBookApp {
 
 struct AppPaneRenderer<'a> {
     app: &'a mut OrderBookApp,
-    state: &'a StateSnapshot,
+    snaps: &'a BTreeMap<MarketId, StateSnapshot>,
     ctx: &'a egui::Context,
 }
 
 impl PaneRenderer for AppPaneRenderer<'_> {
     fn render_pane(&mut self, ui: &mut egui::Ui, pane: PaneKind) {
+        let id = self.app.pane_market(pane).clone();
+        let Some(state) = self
+            .snaps
+            .get(&id)
+            .or_else(|| self.snaps.get(self.app.markets.primary()))
+        else {
+            return;
+        };
+        if self.app.pane_rendered.get(&pane) != Some(&id) {
+            self.app.reset_pane_view(pane);
+            self.app.pane_rendered.insert(pane, id);
+        }
         match pane {
-            PaneKind::Heatmap => self.app.render_heatmap_pane_body(ui, self.ctx, self.state),
-            PaneKind::OrderBook => self.app.render_order_book_pane_body(ui, self.state),
-            PaneKind::MarketImpact => self.app.render_market_impact_pane_body(ui, self.state),
-            PaneKind::FillKill => self.app.render_fill_kill_pane_body(ui, self.state),
-            PaneKind::TradesTape => self.app.render_trades_tape_pane_body(ui, self.state),
+            PaneKind::Heatmap => self.app.render_heatmap_pane_body(ui, self.ctx, state),
+            PaneKind::OrderBook => self.app.render_order_book_pane_body(ui, state),
+            PaneKind::MarketImpact => self.app.render_market_impact_pane_body(ui, state),
+            PaneKind::FillKill => self.app.render_fill_kill_pane_body(ui, state),
+            PaneKind::TradesTape => self.app.render_trades_tape_pane_body(ui, state),
+        }
+    }
+
+    fn tab_title(&mut self, pane: PaneKind) -> egui::WidgetText {
+        match self.app.pane_markets.get(&pane) {
+            Some(id) => format!("{} · {}", pane.title(), id.symbol).into(),
+            None => pane.title().into(),
         }
     }
 }
@@ -257,12 +280,9 @@ impl OrderBookApp {
             .insert(0, "mono".to_owned());
         cc.egui_ctx.set_fonts(fonts);
 
-        let shared = Arc::new(Mutex::new(SharedState::new()));
-        let shutdown_flag = Arc::new(AtomicBool::new(false));
         let picker_state = Arc::new(Mutex::new(PickerSharedState::new()));
         let ticker_shutdown = Arc::new(AtomicBool::new(false));
 
-        let default_symbol = "btcusdt".to_string();
         let (mut layout_store, persist_layout_store_on_next_frame) = if let Some(store) = cc
             .storage
             .and_then(|storage| eframe::get_value::<LayoutStoreV2>(storage, LAYOUT_STORE_V2_KEY))
@@ -297,12 +317,21 @@ impl OrderBookApp {
             let c = cc.egui_ctx.clone();
             move || c.request_repaint()
         });
-        spawn_ws_task(
-            default_symbol.clone(),
-            Arc::clone(&shared),
-            Arc::clone(&shutdown_flag),
+        let mut markets = Markets::new(
+            MarketId::new(Venue::BinanceUsdm, "btcusdt"),
             Some(Arc::clone(&on_data)),
         );
+        // OPENBOOK_MARKETS=btcusdt,ethusdt: the first is primary, the rest stay open.
+        if let Ok(raw) = std::env::var("OPENBOOK_MARKETS") {
+            let ids = Markets::from_env_list(&raw);
+            if let Some((first, rest)) = ids.split_first() {
+                markets.set_primary(first.clone());
+                for id in rest {
+                    markets.keep_open(id.clone());
+                }
+                markets.retain_used([]);
+            }
+        }
         spawn_ticker_task(
             Arc::clone(&picker_state),
             Arc::clone(&ticker_shutdown),
@@ -310,8 +339,7 @@ impl OrderBookApp {
         );
 
         let mut app = Self::from_parts(
-            shared,
-            shutdown_flag,
+            markets,
             picker_state,
             ticker_shutdown,
             dock_tree,
@@ -328,8 +356,7 @@ impl OrderBookApp {
     /// network. `new` spawns the feeds first; tests call this directly.
     #[allow(clippy::too_many_arguments)]
     fn from_parts(
-        shared: Arc<Mutex<SharedState>>,
-        shutdown_flag: Arc<AtomicBool>,
+        markets: Markets,
         picker_state: Arc<Mutex<PickerSharedState>>,
         ticker_shutdown: Arc<AtomicBool>,
         dock_tree: egui_tiles::Tree<PaneKind>,
@@ -338,13 +365,14 @@ impl OrderBookApp {
         active_profile_idx: usize,
         persist_layout_store_on_next_frame: bool,
     ) -> Self {
-        let default_symbol = "btcusdt".to_string();
+        let symbol_input = markets.primary().symbol.to_lowercase();
         Self {
-            shared,
-            shutdown_flag,
+            markets,
+            pane_markets: HashMap::new(),
+            pane_rendered: HashMap::new(),
             picker_state,
             ticker_shutdown,
-            symbol_input: "btcusdt".to_string(),
+            symbol_input,
             picker_open: false,
             picker_query: String::new(),
             picker_selected_idx: 0,
@@ -352,7 +380,6 @@ impl OrderBookApp {
             picker_last_epoch: 0,
             picker_last_query: String::new(),
             picker_filtered: Vec::new(),
-            active_symbol: default_symbol,
             impact_notional_usd: 10_000.0,
             impact_notional_input: "10000".to_string(),
             impact_side_is_buy: true,
@@ -385,34 +412,107 @@ impl OrderBookApp {
             self.symbol_input = self.picker_query.trim().to_lowercase();
         }
 
-        // Shutdown old connection
-        self.shutdown_flag
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-
-        // Give the old thread a moment, then create new flag
-        self.shutdown_flag = Arc::new(AtomicBool::new(false));
-        self.shared = Arc::new(Mutex::new(SharedState::new()));
-
         let symbol = self.symbol_input.trim().to_lowercase();
         let symbol = if symbol.is_empty() {
             "btcusdt".to_string()
         } else {
             symbol
         };
+        let id = MarketId::new(Venue::BinanceUsdm, &symbol);
+        if &id == self.markets.primary() {
+            // Same market: start over from a fresh feed.
+            self.markets.restart(&id);
+            self.pane_rendered.retain(|_, m| m != &id);
+        } else {
+            self.markets.set_primary(id);
+        }
+        self.markets.retain_used(self.pane_markets.values());
+    }
 
-        self.active_symbol = symbol.clone();
+    /// The market `pane` shows: its pin if that market is open, else the primary.
+    fn pane_market(&self, pane: PaneKind) -> &MarketId {
+        match self.pane_markets.get(&pane) {
+            Some(id) if self.markets.shared(id).is_some() => id,
+            _ => self.markets.primary(),
+        }
+    }
 
-        // Reset heatmap state
-        self.heatmap_view.reset();
-        self.ladder_view.reset();
-        self.tape_view.reset();
+    fn reset_pane_view(&mut self, pane: PaneKind) {
+        match pane {
+            PaneKind::Heatmap => self.heatmap_view.reset(),
+            PaneKind::OrderBook => self.ladder_view.reset(),
+            PaneKind::TradesTape => self.tape_view.reset(),
+            PaneKind::FillKill => self.flow_view = flow_view::FlowView::new(),
+            PaneKind::MarketImpact => {}
+        }
+    }
 
-        spawn_ws_task(
-            symbol,
-            Arc::clone(&self.shared),
-            Arc::clone(&self.shutdown_flag),
-            self.on_data.clone(),
-        );
+    /// One snapshot per market on screen, primary first.
+    fn market_snapshots(&self) -> BTreeMap<MarketId, StateSnapshot> {
+        let mut snaps = BTreeMap::new();
+        let wanted = std::iter::once(self.markets.primary()).chain(self.pane_markets.values());
+        for id in wanted {
+            if snaps.contains_key(id) {
+                continue;
+            }
+            if let Some(shared) = self.markets.shared(id) {
+                let snap = crate::net::lock(shared).clone_snapshot(self.impact_notional_usd);
+                snaps.insert(id.clone(), snap);
+            }
+        }
+        snaps
+    }
+
+    /// Header menu: pin panes to open markets.
+    fn markets_menu(&mut self, ui: &mut egui::Ui) {
+        let open: Vec<MarketId> = self.markets.ids().cloned().collect();
+        let title = format!("Markets ({}) ▾", open.len());
+        let mut changed = false;
+        ui.menu_button(title, |ui| {
+            ui.label(
+                egui::RichText::new("Pin a pane to keep it on its market when you switch symbol.")
+                    .color(egui::Color32::GRAY)
+                    .small(),
+            );
+            ui.separator();
+            egui::Grid::new("pane_markets_grid")
+                .num_columns(2)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    for pane in PaneKind::ALL {
+                        ui.label(pane.title());
+                        let current = self.pane_markets.get(&pane).cloned();
+                        let follow = format!("Follow ({})", self.markets.primary().symbol);
+                        let text = current
+                            .as_ref()
+                            .map(|id| id.to_string())
+                            .unwrap_or_else(|| follow.clone());
+                        egui::ComboBox::from_id_salt(("pane_market", pane.id_str()))
+                            .selected_text(text)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(current.is_none(), follow).clicked() {
+                                    self.pane_markets.remove(&pane);
+                                    changed = true;
+                                }
+                                for id in &open {
+                                    let on = current.as_ref() == Some(id);
+                                    if ui.selectable_label(on, id.to_string()).clicked() {
+                                        self.pane_markets.insert(pane, id.clone());
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+                    }
+                });
+            if !self.pane_markets.is_empty() && ui.button("Unpin all").clicked() {
+                self.pane_markets.clear();
+                changed = true;
+            }
+        });
+        if changed {
+            self.markets.retain_used(self.pane_markets.values());
+        }
     }
 
     fn recompute_picker_list(&mut self) {
@@ -585,8 +685,7 @@ impl eframe::App for OrderBookApp {
     }
 
     fn on_exit(&mut self) {
-        self.shutdown_flag
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.markets.close_all();
         self.ticker_shutdown
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -605,10 +704,11 @@ impl eframe::App for OrderBookApp {
             };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
-        let state = {
-            let mut shared = self.shared.lock().unwrap();
-            shared.clone_snapshot(self.impact_notional_usd)
+        let snaps = self.market_snapshots();
+        let Some(state) = snaps.get(self.markets.primary()) else {
+            return;
         };
+        let state = state.clone();
 
         self.sync_profile_indices();
         if self.persist_layout_store_on_next_frame {
@@ -672,6 +772,8 @@ impl eframe::App for OrderBookApp {
                 }
 
                 ui.separator();
+
+                self.markets_menu(ui);
 
                 ui.menu_button("Layout ▾", |ui| {
                     let active_name = self
@@ -1307,7 +1409,7 @@ impl eframe::App for OrderBookApp {
         egui::CentralPanel::default().show(root_ui, |ui| {
             let mut renderer = AppPaneRenderer {
                 app: self,
-                state: &state,
+                snaps: &snaps,
                 ctx,
             };
             let mut behavior = WorkspaceBehavior {
@@ -1356,19 +1458,6 @@ impl OrderBookApp {
         ui.add_space(2.0);
         if self.tape_view.show(ui, state) {
             ui.ctx().request_repaint();
-        }
-    }
-
-    fn base_asset_symbol(&self) -> String {
-        let upper = self.active_symbol.to_uppercase();
-        if let Some(base) = upper.strip_suffix("USDT") {
-            base.to_string()
-        } else if let Some(base) = upper.strip_suffix("USD") {
-            base.to_string()
-        } else if upper.is_empty() {
-            "BASE".to_string()
-        } else {
-            upper
         }
     }
 
@@ -1433,7 +1522,7 @@ impl OrderBookApp {
                 } else {
                     ASK_COLOR
                 };
-                let qty_symbol = self.base_asset_symbol();
+                let qty_symbol = state.base_asset.as_str();
 
                 let mut row = |label: &str, value: String, value_color: egui::Color32| {
                     ui.horizontal(|ui| {
@@ -1520,6 +1609,8 @@ pub struct StateSnapshot {
     pub mark: crate::models::MarkInfo,
     pub oi_notional: f64,
     pub oi_delta_5m: Option<f64>,
+    /// Base asset of the market, e.g. `BTC` (empty until the catalog loads).
+    pub base_asset: String,
 }
 
 impl SharedState {
@@ -1599,6 +1690,11 @@ impl SharedState {
                 .map(|d| d / (self.oi.oi_qty - d))
                 .filter(|r| r.is_finite()),
             metrics: self.metrics.snapshot(),
+            base_asset: self
+                .instrument
+                .as_ref()
+                .map(|i| i.base.clone())
+                .unwrap_or_default(),
         }
     }
 }

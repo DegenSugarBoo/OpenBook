@@ -138,7 +138,7 @@ fn replay_reaches_live_without_gaps() {
     let applied = r.steps.iter().filter(|s| **s == Step::Applied).count();
     assert!(applied > 20, "only {applied} diffs applied");
     assert_eq!(r.st.conn, ConnState::Live);
-    assert!(r.st.trade_history.trades.len() > 0, "no trades replayed");
+    assert!(!r.st.trade_history.trades.is_empty(), "no trades replayed");
     assert!(r.st.mark.mark_price > 0.0, "no mark price replayed");
     assert!(!r.st.depth_history.columns.is_empty());
 }
