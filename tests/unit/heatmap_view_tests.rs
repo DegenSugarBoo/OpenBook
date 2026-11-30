@@ -94,10 +94,12 @@ fn legend_draws_only_once_a_scale_exists_and_stays_inside_the_plot() {
     let data = Rect::from_min_size(pos2(10.0, 10.0), vec2(600.0, 400.0));
     let shapes_for = |view: &HeatmapView| {
         let ctx = egui::Context::default();
-        let out = ctx.run_pass(Default::default(), |ctx| {
+        let mut out = ctx.run_pass(Default::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
             view.draw_legend(&painter, data);
         });
+        // No renderer here to apply the font atlas upload.
+        out.textures_delta.clear();
         out.shapes
     };
     let mut view = HeatmapView::new();

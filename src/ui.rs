@@ -647,6 +647,7 @@ impl eframe::App for OrderBookApp {
         }
         let ctx = &root_ui.ctx().clone();
         frame_probe::snapshot_tick(ctx, self.started);
+        frame_probe::record_tick(ctx, self.started);
 
         let repaint_ms =
             if self.last_interaction_time.elapsed() < Duration::from_millis(INTERACTION_DECAY_MS) {

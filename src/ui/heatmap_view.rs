@@ -106,8 +106,9 @@ impl HeatmapView {
             last_newest_ts: 0,
             last_now: 0.0,
             last_frame: None,
-            min_qty: 0.0,
-            min_qty_input: "0".into(),
+            // Dev aid: `OPENBOOK_MIN_SIZE=10` starts with that filter.
+            min_qty: min_size_env().unwrap_or(0.0),
+            min_qty_input: min_size_env().map_or("0".into(), |v| format!("{v}")),
             contrast: 1.0,
             show_bubbles: true,
             show_profile: true,
@@ -1431,3 +1432,7 @@ fn unix_ms() -> f64 {
 #[cfg(test)]
 #[path = "../../tests/unit/heatmap_view_tests.rs"]
 mod tests;
+
+fn min_size_env() -> Option<f64> {
+    std::env::var("OPENBOOK_MIN_SIZE").ok()?.parse().ok()
+}

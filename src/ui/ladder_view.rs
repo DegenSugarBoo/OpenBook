@@ -61,7 +61,12 @@ pub(super) struct LadderView {
 impl LadderView {
     pub fn new() -> Self {
         Self {
-            group_idx: 0,
+            // Dev aid: `OPENBOOK_LADDER_GROUP=5` starts on that grouping.
+            group_idx: std::env::var("OPENBOOK_LADDER_GROUP")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .and_then(|g| GROUPS.iter().position(|&x| x == g))
+                .unwrap_or(0),
             show_cumulative: true,
             last_frame: None,
             last_epoch: u64::MAX,

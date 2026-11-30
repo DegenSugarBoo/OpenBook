@@ -33,9 +33,19 @@ fn main() -> eframe::Result<()> {
         dhat::Profiler::builder().file_name(output_file).build()
     };
 
+    /// `OPENBOOK_WINDOW=1120x630` sets the window size in points.
+    fn window_size() -> [f32; 2] {
+        std::env::var("OPENBOOK_WINDOW")
+            .ok()
+            .and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
+            })
+            .unwrap_or([1200.0, 800.0])
+    }
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1200.0, 800.0])
+            .with_inner_size(window_size())
             .with_min_inner_size([800.0, 500.0])
             .with_title("Order Book Viewer"),
         ..Default::default()

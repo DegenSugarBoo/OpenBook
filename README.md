@@ -8,7 +8,7 @@ OpenBook is a native desktop app, written in pure Rust, for reading market micro
 
 It needs no GPU shaders or web stack. The whole UI is [egui](https://github.com/emilk/egui) meshes and one texture, so it runs on any machine with a window system: macOS, Linux and Windows.
 
-![OpenBook live on BTCUSDT: stats strip, depth heatmap with trade bubbles, price ladder, sweep-grouped tape, Flow pane and market impact](assets/preview.png)
+![OpenBook live on the combined BTC book (Binance, Bybit, Hyperliquid): stats strip, constituents, depth heatmap with trade bubbles, venue-stacked ladder, sweep-grouped tape, Flow pane and market impact](assets/preview.png)
 
 ## Highlights
 
@@ -140,7 +140,7 @@ src/
     ├── tape_view.rs      sweep-grouped time and sales
     ├── flow_view.rs      sweep regimes, CVD chart, sweep timeline
     ├── stats_bar.rs      metric chips
-    └── frame_probe.rs    OPENBOOK_FRAME_STATS timing
+    └── frame_probe.rs    frame timing, snapshot and recording dev aids
 ```
 
 **Data flow.**
@@ -177,6 +177,15 @@ OPENBOOK_FRAME_STATS=1 cargo run --release                  # live frame stats e
 cargo test --release heatmap_ring::bench -- --ignored --nocapture   # renderer microbenchmark
 cargo test --release frame_bench -- --ignored --nocapture          # whole-UI frame benchmark
 OPENBOOK_NO_VSYNC=1 OPENBOOK_FRAME_STATS=1 cargo run --release     # uncapped fps
+```
+
+Recording and screenshots (needs `ffmpeg` on the path for video):
+
+```bash
+OPENBOOK_WINDOW=1000x624 cargo run --release          # window size in points
+OPENBOOK_MIN_SIZE=10 OPENBOOK_LADDER_GROUP=5 cargo run --release   # start with these settings
+OPENBOOK_RECORD=out.mov OPENBOOK_RECORD_START=180 OPENBOOK_RECORD_SECS=30 cargo run --release
+OPENBOOK_SNAPSHOT=out.ppm OPENBOOK_SNAPSHOT_SECS=20 cargo run --release   # one frame, then quit
 ```
 
 ## Development

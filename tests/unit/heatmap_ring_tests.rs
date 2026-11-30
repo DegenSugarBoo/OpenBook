@@ -107,7 +107,7 @@ fn upload_and_paint_run_headless() {
     let mut ring = HeatRing::new(16, 128);
     let mut slices = vec![slice(1_000, 100.0, 1.0)];
     ring.sync(&slices, 99.0, 101.0, 0.1, 0.0);
-    let _ = ctx.run_pass(Default::default(), |ctx| {
+    let mut out = ctx.run_pass(Default::default(), |ctx| {
         ring.upload(ctx);
         slices.push(slice(1_250, 100.0, 1.0));
         ring.sync(&slices, 99.0, 101.0, 0.1, 0.0);
@@ -117,6 +117,8 @@ fn upload_and_paint_run_headless() {
             eframe::egui::Rect::from_min_size(Default::default(), eframe::egui::vec2(200.0, 100.0));
         ring.paint(&painter, rect, 900.0, 1_600.0, 1_600.0, 99.0, 101.0);
     });
+    // No renderer here to apply the texture uploads; epaint asserts on drop.
+    out.textures_delta.clear();
 }
 
 #[test]
