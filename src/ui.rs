@@ -112,10 +112,7 @@ fn conn_label(state: &StateSnapshot) -> (egui::Color32, String) {
             attempt,
             retry_at_ms,
         } => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64);
-            let secs = retry_at_ms.saturating_sub(now) as f64 / 1e3;
+            let secs = retry_at_ms.saturating_sub(crate::net::http::now_ms()) as f64 / 1e3;
             (amber, format!("↻ Reconnecting in {secs:.1}s (#{attempt})"))
         }
         ConnState::Stopped => (
@@ -195,7 +192,6 @@ pub struct OrderBookApp {
 struct AppPaneRenderer<'a> {
     app: &'a mut OrderBookApp,
     snaps: &'a BTreeMap<MarketId, StateSnapshot>,
-    ctx: &'a egui::Context,
 }
 
 impl PaneRenderer for AppPaneRenderer<'_> {
@@ -212,12 +208,28 @@ impl PaneRenderer for AppPaneRenderer<'_> {
             self.app.reset_pane_view(pane);
             self.app.pane_rendered.insert(pane, id);
         }
-        match pane {
-            PaneKind::Heatmap => self.app.render_heatmap_pane_body(ui, self.ctx, state),
-            PaneKind::OrderBook => self.app.render_order_book_pane_body(ui, state),
-            PaneKind::MarketImpact => self.app.render_market_impact_pane_body(ui, state),
-            PaneKind::FillKill => self.app.render_fill_kill_pane_body(ui, state),
-            PaneKind::TradesTape => self.app.render_trades_tape_pane_body(ui, state),
+        ui.set_min_size(egui::vec2(48.0, 48.0));
+        let app = &mut *self.app;
+        // Live scroll and view animations run at display refresh rate.
+        let animating = match pane {
+            PaneKind::Heatmap => app.heatmap_view.show(ui, state),
+            PaneKind::OrderBook => app.ladder_view.show(ui, state),
+            PaneKind::MarketImpact => {
+                app.render_market_impact_pane_body(ui, state);
+                false
+            }
+            PaneKind::FillKill => {
+                ui.add_space(2.0);
+                app.flow_view.show(ui, state);
+                false
+            }
+            PaneKind::TradesTape => {
+                ui.add_space(2.0);
+                app.tape_view.show(ui, state)
+            }
+        };
+        if animating {
+            ui.ctx().request_repaint();
         }
     }
 
@@ -619,11 +631,58 @@ impl OrderBookApp {
         Ok(deleted_active)
     }
 
+    /// Records a layout action's error, or clears it on success.
+    fn layout_ok<T>(&mut self, res: Result<T, String>) -> Option<T> {
+        self.layout_error_message = res.as_ref().err().cloned();
+        res.ok()
+    }
+
     fn reset_layout(&mut self) {
         self.dock_tree = build_default_tree();
         self.pane_tile_ids = ensure_all_panes(&mut self.dock_tree);
         self.layout_dirty = true;
     }
+}
+
+/// A centred layout dialog with `ok` and Cancel buttons. Cancel closes it;
+/// returns true when `ok` was clicked or `body` reports Enter.
+fn modal(
+    ctx: &egui::Context,
+    title: &str,
+    id: &str,
+    open: &mut bool,
+    ok: &str,
+    body: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    let (mut submit, mut cancel) = (false, false);
+    egui::Window::new(title)
+        .id(egui::Id::unique(id))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .collapsible(false)
+        .resizable(false)
+        .open(open)
+        .show(ctx, |ui| {
+            submit = body(ui);
+            ui.horizontal(|ui| {
+                submit |= ui.button(ok).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+    if cancel {
+        *open = false;
+    }
+    submit
+}
+
+/// A labelled profile-name field; true when Enter was pressed in it.
+fn name_field(ui: &mut egui::Ui, label: &str, text: &mut String) -> bool {
+    ui.label(label);
+    let input = ui.add(
+        egui::TextEdit::singleline(text)
+            .desired_width(260.0)
+            .font(egui::TextStyle::Monospace),
+    );
+    input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
 impl eframe::App for OrderBookApp {
@@ -929,143 +988,70 @@ impl OrderBookApp {
         let mut apply_after_delete: Option<usize> = None;
 
         if self.save_as_modal_open {
-            let mut open = self.save_as_modal_open;
-            let mut create_clicked = false;
-            let mut cancel_clicked = false;
-            egui::Window::new("Save Layout As")
-                .id(egui::Id::unique("layout_save_as_modal"))
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.label("New profile name");
-                    let input = ui.add(
-                        egui::TextEdit::singleline(&mut self.save_as_name_input)
-                            .desired_width(260.0)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                    if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        create_clicked = true;
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("Create").clicked() {
-                            create_clicked = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel_clicked = true;
-                        }
-                    });
-                });
-            if create_clicked {
-                let profile_name = self.save_as_name_input.clone();
-                match self.create_profile(&profile_name) {
-                    Ok(()) => {
-                        open = false;
-                        self.layout_error_message = None;
-                        persist_layout_store_now = true;
-                    }
-                    Err(err) => self.layout_error_message = Some(err),
+            let submit = modal(
+                ctx,
+                "Save Layout As",
+                "layout_save_as_modal",
+                &mut self.save_as_modal_open,
+                "Create",
+                |ui| name_field(ui, "New profile name", &mut self.save_as_name_input),
+            );
+            if submit {
+                let res = self.create_profile(&self.save_as_name_input.clone());
+                if self.layout_ok(res).is_some() {
+                    self.save_as_modal_open = false;
+                    persist_layout_store_now = true;
                 }
             }
-            if cancel_clicked {
-                open = false;
-            }
-            self.save_as_modal_open = open;
         }
 
         if self.rename_modal_open {
-            let mut open = self.rename_modal_open;
-            let mut rename_clicked = false;
-            let mut cancel_clicked = false;
-            egui::Window::new("Rename Layout")
-                .id(egui::Id::unique("layout_rename_modal"))
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.label("Profile name");
-                    let input = ui.add(
-                        egui::TextEdit::singleline(&mut self.rename_name_input)
-                            .desired_width(260.0)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                    if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        rename_clicked = true;
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("Rename").clicked() {
-                            rename_clicked = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel_clicked = true;
-                        }
-                    });
-                });
-            if rename_clicked {
-                let idx = self.selected_profile_idx;
-                let profile_name = self.rename_name_input.clone();
-                match self.rename_profile(idx, &profile_name) {
-                    Ok(()) => {
-                        open = false;
-                        self.layout_error_message = None;
-                        persist_layout_store_now = true;
-                    }
-                    Err(err) => self.layout_error_message = Some(err),
+            let submit = modal(
+                ctx,
+                "Rename Layout",
+                "layout_rename_modal",
+                &mut self.rename_modal_open,
+                "Rename",
+                |ui| name_field(ui, "Profile name", &mut self.rename_name_input),
+            );
+            if submit {
+                let name = self.rename_name_input.clone();
+                let res = self.rename_profile(self.selected_profile_idx, &name);
+                if self.layout_ok(res).is_some() {
+                    self.rename_modal_open = false;
+                    persist_layout_store_now = true;
                 }
             }
-            if cancel_clicked {
-                open = false;
-            }
-            self.rename_modal_open = open;
         }
 
         if self.delete_confirm_open {
-            let mut open = self.delete_confirm_open;
-            let mut delete_clicked = false;
-            let mut cancel_clicked = false;
             let selected_name = self
                 .layout_store
                 .profiles
                 .get(self.selected_profile_idx)
                 .map(|profile| profile.name.as_str())
                 .unwrap_or(DEFAULT_LAYOUT_PROFILE_NAME);
-            egui::Window::new("Delete Layout")
-                .id(egui::Id::unique("layout_delete_modal"))
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
+            let submit = modal(
+                ctx,
+                "Delete Layout",
+                "layout_delete_modal",
+                &mut self.delete_confirm_open,
+                "Delete",
+                |ui| {
                     ui.label(format!("Delete profile \"{}\"?", selected_name));
-                    ui.horizontal(|ui| {
-                        if ui.button("Delete").clicked() {
-                            delete_clicked = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel_clicked = true;
-                        }
-                    });
-                });
-            if delete_clicked {
-                let idx = self.selected_profile_idx;
-                match self.delete_profile(idx) {
-                    Ok(deleted_active) => {
-                        if deleted_active {
-                            apply_after_delete = Some(self.active_profile_idx);
-                        }
-                        open = false;
-                        self.layout_error_message = None;
-                        persist_layout_store_now = true;
+                    false
+                },
+            );
+            if submit {
+                let res = self.delete_profile(self.selected_profile_idx);
+                if let Some(deleted_active) = self.layout_ok(res) {
+                    if deleted_active {
+                        apply_after_delete = Some(self.active_profile_idx);
                     }
-                    Err(err) => self.layout_error_message = Some(err),
+                    self.delete_confirm_open = false;
+                    persist_layout_store_now = true;
                 }
             }
-            if cancel_clicked {
-                open = false;
-            }
-            self.delete_confirm_open = open;
         }
 
         if let Some(idx) = apply_after_delete {
@@ -1156,7 +1142,6 @@ impl OrderBookApp {
             let mut renderer = AppPaneRenderer {
                 app: self,
                 snaps: &snaps,
-                ctx,
             };
             let mut behavior = WorkspaceBehavior {
                 renderer: &mut renderer,
@@ -1169,46 +1154,8 @@ impl OrderBookApp {
             self.layout_dirty = true;
         }
     }
-}
-
-impl OrderBookApp {
-    fn render_heatmap_pane_body(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        state: &StateSnapshot,
-    ) {
-        ui.set_min_size(egui::vec2(48.0, 48.0));
-        let _ = ctx;
-        let frame = self.heatmap_view.show(ui, state);
-        if frame.animating {
-            // Live scroll and view animations run at display refresh rate.
-            ui.ctx().request_repaint();
-        }
-    }
-
-    fn render_fill_kill_pane_body(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) {
-        ui.set_min_size(egui::vec2(48.0, 48.0));
-        ui.add_space(2.0);
-        self.flow_view.show(ui, state);
-    }
-    fn render_order_book_pane_body(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) {
-        ui.set_min_size(egui::vec2(48.0, 48.0));
-        if self.ladder_view.show(ui, state) {
-            ui.ctx().request_repaint();
-        }
-    }
-
-    fn render_trades_tape_pane_body(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) {
-        ui.set_min_size(egui::vec2(48.0, 48.0));
-        ui.add_space(2.0);
-        if self.tape_view.show(ui, state) {
-            ui.ctx().request_repaint();
-        }
-    }
 
     fn render_market_impact_pane_body(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) {
-        ui.set_min_size(egui::vec2(48.0, 48.0));
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {

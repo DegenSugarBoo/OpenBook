@@ -63,7 +63,7 @@ pub struct WsDepthUpdate {
     pub asks: Vec<[String; 2]>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct OrderBook {
     pub bids: BTreeMap<OrderedFloat<f64>, f64>,
     pub asks: BTreeMap<OrderedFloat<f64>, f64>,
@@ -85,12 +85,7 @@ pub struct MarketImpact {
 
 impl OrderBook {
     pub fn new() -> Self {
-        Self {
-            bids: BTreeMap::new(),
-            asks: BTreeMap::new(),
-            last_event_time: 0,
-            clock_offset: 0,
-        }
+        Self::default()
     }
 
     /// Replaces the book. Levels with a non-positive size are skipped.
@@ -120,10 +115,7 @@ impl OrderBook {
     }
 
     pub fn mid(&self) -> Option<f64> {
-        match (self.best_bid(), self.best_ask()) {
-            (Some((b, _)), Some((a, _))) => Some((a + b) / 2.0),
-            _ => None,
-        }
+        Some((self.best_ask()?.0 + self.best_bid()?.0) / 2.0)
     }
 
     pub fn best_bid(&self) -> Option<(f64, f64)> {
@@ -135,10 +127,7 @@ impl OrderBook {
     }
 
     pub fn spread(&self) -> Option<f64> {
-        match (self.best_bid(), self.best_ask()) {
-            (Some((bid, _)), Some((ask, _))) => Some(ask - bid),
-            _ => None,
-        }
+        Some(self.best_ask()?.0 - self.best_bid()?.0)
     }
 
     /// Prune each side of the book to at most `max_levels` closest to the
@@ -169,98 +158,46 @@ impl OrderBook {
         if notional_usd <= 0.0 {
             return MarketImpact::default();
         }
-
-        let mut total_qty_filled = 0.0;
-        let mut total_notional = 0.0;
-        let mut worst_fill_price = 0.0;
-        let mut levels_consumed = 0usize;
-        let mut fully_filled = false;
-
-        let consume_level = |price: f64,
-                             qty: f64,
-                             total_qty_filled: &mut f64,
-                             total_notional: &mut f64,
-                             worst_fill_price: &mut f64,
-                             levels_consumed: &mut usize,
-                             fully_filled: &mut bool| {
-            if price <= 0.0 || qty <= 0.0 {
-                return;
-            }
-
-            let level_notional = price * qty;
-            if level_notional <= 0.0 {
-                return;
-            }
-
-            *levels_consumed += 1;
-            *worst_fill_price = price;
-
-            if *total_notional + level_notional >= notional_usd {
-                let remaining_notional = notional_usd - *total_notional;
-                let partial_qty = remaining_notional / price;
-                *total_qty_filled += partial_qty;
-                *total_notional += remaining_notional;
-                *fully_filled = true;
-            } else {
-                *total_qty_filled += qty;
-                *total_notional += level_notional;
-            }
-        };
-
-        if is_buy {
-            for (&price, &qty) in &self.asks {
-                consume_level(
-                    price.0,
-                    qty,
-                    &mut total_qty_filled,
-                    &mut total_notional,
-                    &mut worst_fill_price,
-                    &mut levels_consumed,
-                    &mut fully_filled,
-                );
-                if fully_filled {
-                    break;
-                }
-            }
+        let mut m = if is_buy {
+            fill(self.asks.iter(), notional_usd)
         } else {
-            for (&price, &qty) in self.bids.iter().rev() {
-                consume_level(
-                    price.0,
-                    qty,
-                    &mut total_qty_filled,
-                    &mut total_notional,
-                    &mut worst_fill_price,
-                    &mut levels_consumed,
-                    &mut fully_filled,
-                );
-                if fully_filled {
-                    break;
-                }
-            }
+            fill(self.bids.iter().rev(), notional_usd)
+        };
+        if m.total_qty_filled > 0.0 {
+            m.avg_fill_price = m.total_notional / m.total_qty_filled;
         }
-
-        let avg_fill_price = if total_qty_filled > 0.0 {
-            total_notional / total_qty_filled
-        } else {
-            0.0
-        };
-        let slippage_pct = if avg_fill_price > 0.0 && mid_price > 0.0 {
-            ((avg_fill_price - mid_price).abs() / mid_price) * 100.0
-        } else {
-            0.0
-        };
-
-        MarketImpact {
-            avg_fill_price,
-            worst_fill_price,
-            slippage_bps: slippage_pct * 100.0,
-            slippage_pct,
-            levels_consumed,
-            total_qty_filled,
-            total_notional,
-            fully_filled,
+        if m.avg_fill_price > 0.0 && mid_price > 0.0 {
+            m.slippage_pct = ((m.avg_fill_price - mid_price).abs() / mid_price) * 100.0;
         }
+        m.slippage_bps = m.slippage_pct * 100.0;
+        m
     }
+}
+
+/// Walks `levels` best first until `notional_usd` is filled.
+fn fill<'a>(
+    levels: impl Iterator<Item = (&'a OrderedFloat<f64>, &'a f64)>,
+    notional_usd: f64,
+) -> MarketImpact {
+    let mut m = MarketImpact::default();
+    for (&OrderedFloat(price), &qty) in levels {
+        let level_notional = price * qty;
+        if price <= 0.0 || qty <= 0.0 || level_notional <= 0.0 {
+            continue;
+        }
+        m.levels_consumed += 1;
+        m.worst_fill_price = price;
+        if m.total_notional + level_notional >= notional_usd {
+            let remaining_notional = notional_usd - m.total_notional;
+            m.total_qty_filled += remaining_notional / price;
+            m.total_notional += remaining_notional;
+            m.fully_filled = true;
+            break;
+        }
+        m.total_qty_filled += qty;
+        m.total_notional += level_notional;
+    }
+    m
 }
 
 /// A compact snapshot of the order book at one point in time (one heatmap column).
@@ -502,17 +439,16 @@ impl TradeHistory {
     pub fn prune_now(&mut self, now_ms: u64) -> usize {
         let cutoff = now_ms.saturating_sub(self.window_ms);
         let initial_len = self.trades.len();
-        while let Some(trade) = self.trades.front() {
-            if trade.received_at_ms < cutoff {
-                self.trades.pop_front();
-            } else {
-                break;
-            }
+        while self
+            .trades
+            .front()
+            .is_some_and(|t| t.received_at_ms < cutoff)
+        {
+            self.trades.pop_front();
         }
-        let removed = initial_len.saturating_sub(self.trades.len());
-        // Reclaim memory when capacity is much larger than usage (e.g. after
-        // a burst of high TPS subsides).  We use 2× as the threshold and
-        // shrink to 1.5× to leave some headroom.
+        let removed = initial_len - self.trades.len();
+        // Reclaim memory after a burst subsides: shrink to 1.5x once
+        // capacity passes 2x usage.
         if removed > 0 {
             let cap = self.trades.capacity();
             let len = self.trades.len();
@@ -816,13 +752,7 @@ impl PriceHistory {
     /// The oldest sample inside `window_ms` before `now_ms`, with the share of
     /// the window it covers.
     pub fn since(&self, now_ms: u64, window_ms: u64) -> Option<(TickerSample, f32)> {
-        let q = if window_ms <= FINE_KEEP_MS - 2 * FINE_STEP_MS {
-            &self.fine
-        } else {
-            &self.coarse
-        };
-        let from = now_ms.saturating_sub(window_ms);
-        let s = *q.iter().find(|s| s.ts_ms >= from)?;
+        let s = *self.points(now_ms, window_ms).next()?;
         let cover = (now_ms.saturating_sub(s.ts_ms) as f32 / window_ms as f32).min(1.0);
         (cover > 0.0).then_some((s, cover))
     }
@@ -848,8 +778,9 @@ impl PriceHistory {
 }
 
 /// Status of the picker data feed.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum PickerStatus {
+    #[default]
     Loading,
     Live,
     Stale,
@@ -858,6 +789,7 @@ pub enum PickerStatus {
 }
 
 /// Shared state for the symbol picker.
+#[derive(Default)]
 pub struct PickerSharedState {
     pub catalog: Vec<SymbolCatalogEntry>,
     pub live_tickers: HashMap<String, LiveTicker>,
@@ -867,12 +799,7 @@ pub struct PickerSharedState {
 
 impl PickerSharedState {
     pub fn new() -> Self {
-        Self {
-            catalog: Vec::new(),
-            live_tickers: HashMap::new(),
-            ticker_epoch: 0,
-            status: PickerStatus::Loading,
-        }
+        Self::default()
     }
 }
 

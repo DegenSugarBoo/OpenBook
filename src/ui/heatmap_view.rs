@@ -81,15 +81,8 @@ pub(super) struct HeatmapView {
     sprites: Option<egui::TextureHandle>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct HeatmapFrame {
-    /// The view is moving (live scroll or an animation in flight): repaint next frame.
-    pub animating: bool,
-}
-
 impl HeatmapView {
     pub fn new() -> Self {
-        let max_side = RING_ROWS;
         let view = View {
             center: 0.0,
             range: 0.0,
@@ -97,7 +90,7 @@ impl HeatmapView {
             window_ms: DEFAULT_WINDOW_MS,
         };
         Self {
-            ring: HeatRing::new(RING_COLS, max_side),
+            ring: HeatRing::new(RING_COLS, RING_ROWS),
             shown: view,
             target: view,
             initialized: false,
@@ -243,7 +236,9 @@ impl HeatmapView {
         before != self.shown
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) -> HeatmapFrame {
+    /// Returns true while the view is moving (live scroll or an animation in
+    /// flight), so the next frame should be painted.
+    pub fn show(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) -> bool {
         let frame_now = Instant::now();
         let dt = self
             .last_frame
@@ -262,7 +257,7 @@ impl HeatmapView {
                         .italics(),
                 );
             });
-            return HeatmapFrame { animating: false };
+            return false;
         }
 
         if !self.initialized {
@@ -301,7 +296,7 @@ impl HeatmapView {
             pos2(outer.right() - Y_AXIS_W, outer.bottom() - X_AXIS_H),
         );
         if plot.width() < 40.0 || plot.height() < 40.0 {
-            return HeatmapFrame { animating: false };
+            return false;
         }
         let strip_w = if self.show_profile {
             (plot.width() * 0.14).clamp(36.0, 120.0)
@@ -535,8 +530,7 @@ impl HeatmapView {
         // Status chips.
         self.draw_status(ui, &painter, data, state);
 
-        let animating = moved || profile_moving || self.is_live() || resp.dragged();
-        HeatmapFrame { animating }
+        moved || profile_moving || self.is_live() || resp.dragged()
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -1140,9 +1134,6 @@ fn draw_grid(painter: &egui::Painter, map: &Mapping, price_step: f64, time_step:
     }
 }
 
-/// Best bid / best ask over time as step lines, extended live to "now".
-/// Forced liquidations as triangles: a liquidated long (forced sell) points
-/// down, a liquidated short points up. Area grows with notional.
 /// Sprite atlas: cell 0 is an anti-aliased disc, cells 1.. are rings of
 /// decreasing relative thickness (so outlines stay ~1 pt at any radius).
 const SPRITE_CELL: usize = 128;
@@ -1193,6 +1184,8 @@ pub(super) fn ring_cell(r: f32) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
+/// Forced liquidations as triangles: a liquidated long (forced sell) points
+/// down, a liquidated short points up. Area grows with notional.
 fn draw_liquidations(painter: &egui::Painter, map: &Mapping, state: &StateSnapshot) {
     const LONG_LIQ: Color32 = Color32::from_rgb(232, 121, 249);
     const SHORT_LIQ: Color32 = Color32::from_rgb(56, 189, 248);
@@ -1221,6 +1214,7 @@ fn draw_liquidations(painter: &egui::Painter, map: &Mapping, state: &StateSnapsh
     }
 }
 
+/// Best bid / best ask over time as step lines, extended live to "now".
 fn draw_bbo(painter: &egui::Painter, map: &Mapping, state: &StateSnapshot, now: f64) {
     let slices = state.depth_slices.as_ref();
     let start = slices
@@ -1293,24 +1287,12 @@ fn draw_bbo(painter: &egui::Painter, map: &Mapping, state: &StateSnapshot, now: 
 /// worst fill of a market order of the configured size, with a tick at the
 /// average fill. Long bars mean thin books.
 fn draw_impact(painter: &egui::Painter, axis: Rect, map: &Mapping, state: &StateSnapshot) {
-    const BUY: Color32 = Color32::from_rgb(52, 211, 153);
-    const SELL: Color32 = Color32::from_rgb(251, 113, 133);
     let sides = [
-        (
-            &state.buy_impact,
-            state.asks.first().map(|l| l.0),
-            BUY,
-            0.0_f32,
-        ),
-        (
-            &state.sell_impact,
-            state.bids.first().map(|l| l.0),
-            SELL,
-            5.0_f32,
-        ),
+        (&state.buy_impact, state.asks.first(), BID_LINE, 0.0_f32),
+        (&state.sell_impact, state.bids.first(), ASK_LINE, 5.0_f32),
     ];
     for (imp, touch, color, dx) in sides {
-        let Some(touch) = touch else { continue };
+        let Some(&(touch, _)) = touch else { continue };
         if imp.total_qty_filled <= 0.0 {
             continue;
         }
