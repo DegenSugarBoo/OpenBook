@@ -1,6 +1,6 @@
-# OpenBook: a real-time order book viewer for Binance futures
+# OpenBook: a real-time order book viewer for crypto and RWA perps
 
-OpenBook is a native desktop app, written in pure Rust, for reading **Binance USDT-M futures** market microstructure live.
+OpenBook is a native desktop app, written in pure Rust, for reading market microstructure live on **Binance** (USD-M, COIN-M, spot), **Bybit** (linear, inverse, spot) and **Hyperliquid** (including trade.xyz RWA perps), or on all of them combined.
 
 - It streams depth, trades, liquidations, mark price and funding.
 - It draws a Bookmap-style liquidity heatmap that scrolls and zooms at your display's refresh rate.
@@ -56,8 +56,13 @@ It needs no GPU shaders or web stack. The whole UI is [egui](https://github.com/
   - The UI is woken by data, not by polling.
 - **Workspace**
   - Dockable panes (`egui_tiles`) and layout profiles.
-  - Symbol picker over every USDT perpetual, with live 24 h tickers.
-  - **Several markets at once**: pin any pane to a market from the `Markets ▾` menu and it stays there while the rest follow the picker. `OPENBOOK_MARKETS=btcusdt,ethusdt` opens a list at startup.
+  - Symbol picker per venue, with venue badges and live 24 h tickers.
+  - **Several markets at once**: pin any pane to a market from the `Markets ▾` menu and it stays there while the rest follow the picker. `OPENBOOK_MARKETS=btcusdt,ALL:BTC,HL:xyz:TSLA` opens a list at startup (no prefix means Binance USD-M).
+- **Combined book** (`ALL` in the venue menu)
+  - `BTC` sums the BTC perps on Binance, Bybit and Hyperliquid; `BTC+SPOT` adds the spot books. Books are bucketed onto the coarsest venue tick and summed, and trades, liquidations and open interest are merged.
+  - Cumulative and segregated at once: the heatmap shows total liquidity, while the ladder bars and the book profile are split by venue colour. Hovering a ladder row gives each venue's size and share.
+  - Venues can disagree on price by a few bps; the ladder then reads "crossed" in amber instead of hiding the gap.
+  - Hyperliquid streams 20 levels a side and has no server-time endpoint, so its depth is shallow and latency reads N/A.
 - **Venue layer**
   - Each venue adapter turns its own wire format and sync rules into one set of normalized events (book snapshot and delta, trade, liquidation, mark, open interest, clock).
   - Instruments carry tick, lot and contract size, so sizes are always base units and notionals USD.

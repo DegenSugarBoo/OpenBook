@@ -21,10 +21,13 @@ pub enum Venue {
     BybitSpot,
     /// Hyperliquid perps, including builder-deployed dexes (`xyz:TSLA`).
     Hyperliquid,
+    /// One asset summed across venues; the symbol is the base (`BTC`).
+    Combined,
 }
 
 impl Venue {
-    pub const ALL: [Venue; 7] = [
+    pub const ALL: [Venue; 8] = [
+        Venue::Combined,
         Venue::BinanceUsdm,
         Venue::BinanceCoinm,
         Venue::BinanceSpot,
@@ -43,6 +46,7 @@ impl Venue {
             Venue::BybitInverse => "Bybit inverse",
             Venue::BybitSpot => "Bybit Spot",
             Venue::Hyperliquid => "Hyperliquid",
+            Venue::Combined => "Combined (all venues)",
         }
     }
 
@@ -55,6 +59,7 @@ impl Venue {
             Venue::BybitInverse => "BY-I",
             Venue::BybitSpot => "BY-S",
             Venue::Hyperliquid => "HL",
+            Venue::Combined => "ALL",
         }
     }
 
@@ -63,7 +68,7 @@ impl Venue {
         match self {
             Venue::BinanceCoinm => "BTCUSD_PERP",
             Venue::BybitInverse => "BTCUSD",
-            Venue::Hyperliquid => "BTC",
+            Venue::Hyperliquid | Venue::Combined => "BTC",
             _ => "BTCUSDT",
         }
     }
@@ -74,6 +79,7 @@ impl Venue {
             Venue::BinanceCoinm => "BTCUSD_PERP",
             Venue::BybitInverse => "BTCUSD",
             Venue::Hyperliquid => "BTC or xyz:TSLA",
+            Venue::Combined => "BTC, or BTC+SPOT",
             _ => "BTCUSDT",
         }
     }
@@ -274,6 +280,11 @@ impl SharedState {
             FeedEvent::Liquidation(l) => {
                 self.metrics
                     .on_liquidation(l.ts_ms, l.side_is_sell, l.price, l.qty);
+                if self.liquidations.len() >= crate::models::LIQUIDATIONS_KEPT {
+                    self.liquidations.pop_front();
+                }
+                self.liquidations.push_back(l);
+                self.liquidation_total += 1;
                 false
             }
             FeedEvent::Mark(m) => {

@@ -20,6 +20,24 @@ fn colours(venue: Venue) -> (egui::Color32, egui::Color32) {
             egui::Color32::from_rgb(151, 252, 228),
             egui::Color32::from_rgb(7, 39, 35),
         ),
+        Venue::Combined => (
+            egui::Color32::from_rgb(168, 120, 255),
+            egui::Color32::from_rgb(20, 10, 40),
+        ),
+    }
+}
+
+/// The colour that stands for `venue` in stacked per-venue bars.
+pub fn venue_colour(venue: Venue) -> egui::Color32 {
+    match venue {
+        Venue::BinanceUsdm => egui::Color32::from_rgb(240, 185, 11),
+        Venue::BinanceSpot => egui::Color32::from_rgb(200, 150, 40),
+        Venue::BinanceCoinm => egui::Color32::from_rgb(255, 214, 102),
+        Venue::BybitLinear => egui::Color32::from_rgb(247, 120, 30),
+        Venue::BybitSpot => egui::Color32::from_rgb(190, 100, 40),
+        Venue::BybitInverse => egui::Color32::from_rgb(255, 160, 90),
+        Venue::Hyperliquid => egui::Color32::from_rgb(110, 230, 200),
+        Venue::Combined => egui::Color32::from_rgb(168, 120, 255),
     }
 }
 

@@ -69,3 +69,34 @@ pub(super) fn summary(v: &mut [f32]) -> [f32; 4] {
     let at = |q: f32| v[((v.len() - 1) as f32 * q).round() as usize];
     [at(0.5), at(0.95), at(0.99), v[v.len() - 1]]
 }
+
+/// Dev aid: `OPENBOOK_SNAPSHOT=/path/out.ppm` saves one frame after
+/// `OPENBOOK_SNAPSHOT_SECS` (default 15) seconds, then quits.
+pub(super) fn snapshot_tick(ctx: &eframe::egui::Context, started: Instant) {
+    use eframe::egui::{ScreenshotCallback, ViewportCommand};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    let Some(path) = std::env::var_os("OPENBOOK_SNAPSHOT") else {
+        return;
+    };
+    let secs: u64 = std::env::var("OPENBOOK_SNAPSHOT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15);
+    if started.elapsed() >= Duration::from_secs(secs) && !ASKED.swap(true, Ordering::Relaxed) {
+        let c = ctx.clone();
+        ctx.send_viewport_cmd(ViewportCommand::Screenshot(ScreenshotCallback::new(
+            move |img| {
+                let [w, h] = img.size;
+                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                for p in &img.pixels {
+                    out.extend_from_slice(&[p.r(), p.g(), p.b()]);
+                }
+                let _ = std::fs::write(&path, out);
+                c.send_viewport_cmd(ViewportCommand::Close);
+                c.request_repaint();
+            },
+        )));
+    }
+    ctx.request_repaint_after(Duration::from_millis(200));
+}

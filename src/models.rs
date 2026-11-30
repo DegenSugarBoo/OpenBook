@@ -479,6 +479,8 @@ impl Trade {
 pub struct TradeHistory {
     pub trades: VecDeque<Trade>,
     pub window_ms: u64,
+    /// Trades ever added; lets a reader pick up only new ones.
+    pub total: u64,
 }
 
 impl TradeHistory {
@@ -486,12 +488,14 @@ impl TradeHistory {
         Self {
             trades: VecDeque::new(),
             window_ms,
+            total: 0,
         }
     }
 
     pub fn add_trade(&mut self, trade: Trade) {
         let now_ms = trade.received_at_ms;
         self.trades.push_back(trade);
+        self.total += 1;
         self.prune_now(now_ms);
     }
 
@@ -633,7 +637,24 @@ pub struct SharedState {
     pub tick_size: f64,
     pub price_decimals: usize,
     pub instrument: Option<crate::market::Instrument>,
+    /// Combined markets: each source's book on the combined tick, best first.
+    pub sources: Arc<Vec<SourceBook>>,
+    /// Recent liquidations (newest last) and how many were ever seen.
+    pub liquidations: VecDeque<crate::market::Liquidation>,
+    pub liquidation_total: u64,
 }
+
+/// One venue's share of a combined book.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceBook {
+    pub id: crate::market::MarketId,
+    pub live: bool,
+    pub bids: Arc<Vec<(f64, f64)>>,
+    pub asks: Arc<Vec<(f64, f64)>>,
+}
+
+/// Liquidations kept for readers such as the combiner.
+pub const LIQUIDATIONS_KEPT: usize = 256;
 
 impl SharedState {
     pub fn new() -> Self {
@@ -662,6 +683,9 @@ impl SharedState {
             tick_size: 0.1,
             price_decimals: 1,
             instrument: None,
+            sources: Arc::new(Vec::new()),
+            liquidations: VecDeque::new(),
+            liquidation_total: 0,
         }
     }
 }

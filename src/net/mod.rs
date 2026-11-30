@@ -16,6 +16,7 @@ pub mod binance;
 pub mod binance_book;
 pub mod bybit;
 pub mod catalogs;
+pub mod combine;
 pub mod depth_sync;
 pub mod http;
 pub mod hyperliquid;
@@ -218,6 +219,23 @@ pub fn spawn_market_task(
             on_data,
         ));
     }
+}
+
+/// Spawn the combiner for a combined market over `sources`.
+pub fn spawn_combiner(
+    id: &MarketId,
+    sources: Vec<(MarketId, Arc<Mutex<SharedState>>)>,
+    shared: Arc<Mutex<SharedState>>,
+    shutdown: impl Into<Shutdown>,
+    on_data: Option<OnData>,
+) {
+    let combiner = combine::Combiner::new(id.clone(), sources);
+    runtime().spawn(combine::run_combiner(
+        combiner,
+        shared,
+        shutdown.into(),
+        on_data,
+    ));
 }
 
 /// Spawn the symbol-picker catalog for `venue` on the shared runtime.

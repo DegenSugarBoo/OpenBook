@@ -223,6 +223,19 @@ async fn fetch_rows(venue: Venue) -> Result<Vec<CatalogRow>, String> {
             }
             Ok(rows)
         }
+        Venue::Combined => {
+            // Assets listed as USD-M perps; the combined symbol is the base.
+            let body = get("https://fapi.binance.com/fapi/v1/ticker/24hr").await?;
+            Ok(binance_rows(Product::Spot, &body)?
+                .into_iter()
+                .filter(|r| r.quote == "USDT")
+                .map(|r| CatalogRow {
+                    symbol: r.base.clone(),
+                    quote: "USD".into(),
+                    ..r
+                })
+                .collect())
+        }
         Venue::BinanceUsdm => Err("USD-M uses the live ticker feed".into()),
     }
 }

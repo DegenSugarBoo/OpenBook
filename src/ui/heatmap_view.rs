@@ -789,6 +789,21 @@ impl HeatmapView {
                 self.profile_target[r].1 += q as f32;
             }
         }
+        // Each venue's size per row on a combined market.
+        let n_src = state.sources.len();
+        let mut shares = vec![0.0_f32; if n_src > 0 { rows * n_src } else { 0 }];
+        for (j, src) in state.sources.iter().enumerate() {
+            for &(p, q) in src.bids.iter().take_while(|l| l.0 >= map.pmin) {
+                if let Some(r) = row_of(p) {
+                    shares[r * n_src + j] += q as f32;
+                }
+            }
+            for &(p, q) in src.asks.iter().take_while(|l| l.0 <= map.pmax) {
+                if let Some(r) = row_of(p) {
+                    shares[r * n_src + j] += q as f32;
+                }
+            }
+        }
         let k = 1.0 - (-dt / TAU_PROFILE).exp();
         let mut moving = false;
         let mut max_now = 0.0_f32;
@@ -811,6 +826,23 @@ impl HeatmapView {
             }
             let len = (q / max).sqrt().min(1.0) * w;
             let y0 = strip.top() + i as f32 * row_h;
+            if n_src > 0 {
+                let row = &shares[i * n_src..(i + 1) * n_src];
+                let sum: f32 = row.iter().sum();
+                if sum > 0.0 {
+                    let mut x = strip.left() + 1.0;
+                    for (src, &sq) in state.sources.iter().zip(row) {
+                        let seg = sq / sum * len;
+                        painter.rect_filled(
+                            Rect::from_min_max(pos2(x, y0), pos2(x + seg, y0 + row_h - 0.6)),
+                            0.0,
+                            super::venue_badge::venue_colour(src.id.venue).gamma_multiply(0.8),
+                        );
+                        x += seg;
+                    }
+                    continue;
+                }
+            }
             let t = self.ring.intensity(q).max(0.35);
             let color = self.ring.ramp_color(t);
             painter.rect_filled(

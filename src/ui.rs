@@ -215,6 +215,7 @@ pub struct OrderBookApp {
     frame_probe: Option<frame_probe::FrameProbe>,
     // Heatmap state
     last_interaction_time: Instant,
+    started: Instant,
     /// Repaint-on-data hook handed to the network tasks.
     on_data: Option<crate::net::OnData>,
 }
@@ -415,6 +416,7 @@ impl OrderBookApp {
             tape_view: tape_view::TapeView::new(),
             frame_probe: frame_probe::FrameProbe::from_env(),
             last_interaction_time: Instant::now(),
+            started: Instant::now(),
             on_data: None,
         }
     }
@@ -744,6 +746,7 @@ impl eframe::App for OrderBookApp {
             probe.on_frame(frame.info().cpu_usage);
         }
         let ctx = &root_ui.ctx().clone();
+        frame_probe::snapshot_tick(ctx, self.started);
 
         let repaint_ms =
             if self.last_interaction_time.elapsed() < Duration::from_millis(INTERACTION_DECAY_MS) {
@@ -1688,6 +1691,8 @@ pub struct StateSnapshot {
     pub oi_delta_5m: Option<f64>,
     /// Base asset of the market, e.g. `BTC` (empty until the catalog loads).
     pub base_asset: String,
+    /// Each venue's book on a combined market (empty otherwise).
+    pub sources: Arc<Vec<crate::models::SourceBook>>,
 }
 
 impl SharedState {
@@ -1772,6 +1777,7 @@ impl SharedState {
                 .as_ref()
                 .map(|i| i.base.clone())
                 .unwrap_or_default(),
+            sources: Arc::clone(&self.sources),
         }
     }
 }

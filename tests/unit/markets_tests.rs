@@ -15,6 +15,20 @@ fn env_list_parses_and_normalizes() {
 }
 
 #[test]
+fn env_list_takes_venue_prefixes() {
+    use crate::market::Venue;
+    let ids = Markets::from_env_list("all:btc,HL:xyz:TSLA,by-f:ethusdt");
+    assert_eq!(
+        ids,
+        vec![
+            MarketId::new(Venue::Combined, "BTC"),
+            MarketId::new(Venue::Hyperliquid, "xyz:TSLA"),
+            MarketId::new(Venue::BybitLinear, "ETHUSDT"),
+        ]
+    );
+}
+
+#[test]
 fn switching_primary_keeps_pinned_markets_only() {
     let mut m = offline();
     let btc = id("btcusdt");

@@ -323,3 +323,57 @@ fn live_all_venues() {
     }
     assert!(failed.is_empty(), "not live: {failed:?}");
 }
+
+/// Combined BTC across BN-F, BY-F and HL reaches Live with every venue's
+/// share. Network; `cargo test --release live_combined -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn live_combined() {
+    use crate::market::{MarketId, Venue};
+    let id = MarketId::new(Venue::Combined, "BTC");
+    let (h, shutdown) = ShutdownHandle::new();
+    let sources: Vec<_> = combine::sources_for("BTC")
+        .into_iter()
+        .map(|sid| {
+            let s = Arc::new(Mutex::new(SharedState::new()));
+            spawn_market_task(&sid, Arc::clone(&s), shutdown.clone(), None);
+            (sid, s)
+        })
+        .collect();
+    let shared = Arc::new(Mutex::new(SharedState::new()));
+    spawn_combiner(&id, sources, Arc::clone(&shared), shutdown, None);
+    std::thread::sleep(Duration::from_secs(20));
+    let st = lock(&shared);
+    println!(
+        "{:?} {} tick={} bb={:?} ba={:?} trades={} oi={:.0}",
+        st.conn,
+        st.status_msg,
+        st.tick_size,
+        st.order_book.best_bid(),
+        st.order_book.best_ask(),
+        st.trade_history.trades.len(),
+        st.oi.oi_notional
+    );
+    for s in st.sources.iter() {
+        println!(
+            "  {} live={} bids={} asks={} bb={:?}",
+            s.id,
+            s.live,
+            s.bids.len(),
+            s.asks.len(),
+            s.bids.first()
+        );
+    }
+    assert_eq!(st.conn, ConnState::Live);
+    assert!(st.sources.iter().all(|s| s.live && !s.bids.is_empty()));
+    let (b, a) = (
+        st.order_book.best_bid().unwrap().0,
+        st.order_book.best_ask().unwrap().0,
+    );
+    // Venues may disagree by a few bps; anything wide means a bucketing bug.
+    assert!(
+        (b - a) / a < 0.002,
+        "combined book crossed too far: {b} {a}"
+    );
+    h.trigger();
+}

@@ -8,6 +8,7 @@
 //! Hovering a row shows what sweeping to that level would cost.
 
 use super::heatmap_view::{compact_notional, compact_qty};
+use super::venue_badge::venue_colour;
 use super::{aggregate_ladder, format_price, StateSnapshot};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke};
 use std::collections::HashMap;
@@ -113,6 +114,29 @@ impl LadderView {
         let key = |is_bid: bool, price: f64| Key {
             is_bid,
             bucket: (price / bucket).round() as i64,
+        };
+        // Each venue's size per ladder row, for the stacked bars.
+        let venue_rows = |is_bid: bool| -> Vec<HashMap<i64, f64>> {
+            state
+                .sources
+                .iter()
+                .map(|s| {
+                    let side = if is_bid { &s.bids } else { &s.asks };
+                    aggregate_ladder(side, bucket, tick, !is_bid, per_side + 4)
+                        .into_iter()
+                        .map(|(p, q)| ((p / bucket).round() as i64, q))
+                        .collect()
+                })
+                .collect()
+        };
+        let venue_asks = venue_rows(false);
+        let venue_bids = venue_rows(true);
+        let shares = |is_bid: bool, price: f64| -> Vec<f64> {
+            let k = (price / bucket).round() as i64;
+            let maps = if is_bid { &venue_bids } else { &venue_asks };
+            maps.iter()
+                .map(|m| m.get(&k).copied().unwrap_or(0.0))
+                .collect()
         };
 
         // Flashes: compare against the previous book only when the book moved.
@@ -225,11 +249,29 @@ impl LadderView {
                 if (*bar - target).abs() > 0.4 {
                     animating = true;
                 }
-                painter.rect_filled(
-                    Rect::from_min_size(pos2(bar_left, y + 2.0), vec2(*bar, ROW_H - 4.0)),
-                    1.5,
-                    bar_color,
-                );
+                let parts = shares(is_bid, price);
+                let parts_sum: f64 = parts.iter().sum();
+                if parts_sum > 0.0 {
+                    // Segregated: the bar split by each venue's share.
+                    let mut x = bar_left;
+                    for (src, q) in state.sources.iter().zip(&parts) {
+                        let w = (*q / parts_sum) as f32 * *bar;
+                        if w > 0.0 {
+                            painter.rect_filled(
+                                Rect::from_min_size(pos2(x, y + 2.0), vec2(w, ROW_H - 4.0)),
+                                0.0,
+                                venue_colour(src.id.venue).gamma_multiply(0.62),
+                            );
+                        }
+                        x += w;
+                    }
+                } else {
+                    painter.rect_filled(
+                        Rect::from_min_size(pos2(bar_left, y + 2.0), vec2(*bar, ROW_H - 4.0)),
+                        1.5,
+                        bar_color,
+                    );
+                }
 
                 if let Some(f) = self.flashes.get(&k) {
                     let a = 1.0 - now.duration_since(f.at).as_secs_f32() / FLASH_S;
@@ -291,6 +333,7 @@ impl LadderView {
             let side = if is_bid { &bids } else { &asks };
             let mid = state.mid_price;
             let level = side[i].0;
+            let parts = shares(is_bid, level);
             let (cq, cn) = side[..=i]
                 .iter()
                 .fold((0.0, 0.0), |(q, n), &(p, l)| (q + l, n + p * l));
@@ -330,13 +373,23 @@ impl LadderView {
                     format_price(avg, state.price_decimals),
                     slip_bps
                 ));
+                let total: f64 = parts.iter().sum();
+                if total > 0.0 {
+                    ui.separator();
+                    for (src, q) in state.sources.iter().zip(&parts) {
+                        ui.horizontal(|ui| {
+                            super::venue_badge::venue_badge(ui, src.id.venue, 14.0);
+                            ui.label(format!("{}  ·  {:.0}%", compact_qty(*q), q / total * 100.0));
+                        });
+                    }
+                }
             });
         }
         animating
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, state: &StateSnapshot) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             ui.label(egui::RichText::new("Group").color(LABEL).small());
             for (i, &g) in GROUPS.iter().enumerate() {
@@ -364,6 +417,19 @@ impl LadderView {
                 egui::RichText::new("Σ depth").small(),
             )
             .on_hover_text("Shade cumulative depth behind the level bars");
+            if !state.sources.is_empty() {
+                ui.separator();
+                for src in state.sources.iter() {
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    ui.painter().rect_filled(r, 1.0, venue_colour(src.id.venue));
+                    let t = egui::RichText::new(src.id.venue.short()).small();
+                    ui.label(if src.live {
+                        t.color(VALUE)
+                    } else {
+                        t.color(LABEL).strikethrough()
+                    });
+                }
+            }
         });
         ui.add_space(2.0);
     }
@@ -405,9 +471,14 @@ impl LadderView {
             painter.text(
                 pos2(r.right() - 6.0, r.center().y),
                 Align2::RIGHT_CENTER,
-                format!("spread {ticks}t · {bps:.2}bp"),
+                if spread < 0.0 {
+                    format!("crossed {}t · {:.2}bp", -ticks, -bps)
+                } else {
+                    format!("spread {ticks}t · {bps:.2}bp")
+                },
                 FontId::monospace(10.5),
-                LABEL,
+                // Venues disagree on price: an arbitrage gap, not an error.
+                if spread < 0.0 { SHRINK } else { LABEL },
             );
         }
         // Thin imbalance bar of the visible ladder along the bottom edge.

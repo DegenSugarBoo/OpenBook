@@ -2,7 +2,7 @@
 //!
 //! The workspace follows a primary market; any pane can be pinned to another
 //! open market. A feed runs while something uses it: the primary market, a
-//! pinned pane, or the `OPENBOOK_MARKETS` list.
+//! pinned pane, or the `OPENBOOK_MARKETS` list (`btcusdt,ALL:BTC,HL:xyz:TSLA`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -29,6 +29,8 @@ pub struct Markets {
     primary: MarketId,
     /// Markets kept open even when nothing shows them.
     keep: BTreeSet<MarketId>,
+    /// Combined market → the source markets it reads.
+    deps: BTreeMap<MarketId, Vec<MarketId>>,
     on_data: Option<OnData>,
     /// False in tests: feeds get state but no network task.
     spawn: bool,
@@ -40,6 +42,7 @@ impl Markets {
             feeds: BTreeMap::new(),
             primary: primary.clone(),
             keep: BTreeSet::new(),
+            deps: BTreeMap::new(),
             on_data,
             spawn: true,
         };
@@ -62,6 +65,7 @@ impl Markets {
             feeds,
             primary,
             keep: BTreeSet::new(),
+            deps: BTreeMap::new(),
             on_data: None,
             spawn: false,
         }
@@ -72,7 +76,17 @@ impl Markets {
         raw.split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| MarketId::new(Venue::BinanceUsdm, s))
+            .map(|s| {
+                // `ALL:BTC`, `HL:xyz:TSLA`; no known prefix means USD-M.
+                s.split_once(':')
+                    .and_then(|(v, sym)| {
+                        Venue::ALL
+                            .into_iter()
+                            .find(|x| x.short().eq_ignore_ascii_case(v))
+                            .map(|v| MarketId::new(v, sym))
+                    })
+                    .unwrap_or_else(|| MarketId::new(Venue::BinanceUsdm, s))
+            })
             .collect()
     }
 
@@ -93,10 +107,34 @@ impl Markets {
         if self.feeds.contains_key(id) {
             return;
         }
+        let mut sources = Vec::new();
+        if id.venue == Venue::Combined {
+            for src in crate::net::combine::sources_for(&id.symbol) {
+                self.open(&src);
+                sources.push((src.clone(), Arc::clone(&self.feeds[&src].shared)));
+            }
+            self.deps
+                .insert(id.clone(), sources.iter().map(|(s, _)| s.clone()).collect());
+        }
         let shared = Arc::new(Mutex::new(SharedState::new()));
         let shutdown = if self.spawn {
             let (handle, shutdown) = ShutdownHandle::new();
-            crate::net::spawn_market_task(id, Arc::clone(&shared), shutdown, self.on_data.clone());
+            if id.venue == Venue::Combined {
+                crate::net::spawn_combiner(
+                    id,
+                    sources,
+                    Arc::clone(&shared),
+                    shutdown,
+                    self.on_data.clone(),
+                );
+            } else {
+                crate::net::spawn_market_task(
+                    id,
+                    Arc::clone(&shared),
+                    shutdown,
+                    self.on_data.clone(),
+                );
+            }
             Some(handle)
         } else {
             None
@@ -134,6 +172,12 @@ impl Markets {
         let mut used: BTreeSet<&MarketId> = in_use.into_iter().collect();
         used.insert(&self.primary);
         used.extend(self.keep.iter());
+        let deps: Vec<&MarketId> = used
+            .iter()
+            .filter_map(|id| self.deps.get(*id))
+            .flatten()
+            .collect();
+        used.extend(deps);
         let drop: Vec<MarketId> = self
             .feeds
             .keys()
@@ -142,6 +186,7 @@ impl Markets {
             .collect();
         for id in drop {
             self.feeds.remove(&id);
+            self.deps.remove(&id);
         }
     }
 }
