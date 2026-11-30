@@ -122,10 +122,12 @@ fn heatmap_bench() {
     let mut ring = HeatRing::new(RING_COLS, RING_ROWS);
     let regrid = time(30, || {
         let mut r = HeatRing::new(RING_COLS, RING_ROWS);
+        r.set_view_height(IMG_H as f32);
         r.sync(&slices, pmin, pmax, TICK, 0.0);
         std::hint::black_box(&r);
     })
     .report("new: regrid (zoom >2-3x / pan out of grid)");
+    ring.set_view_height(IMG_H as f32);
     ring.sync(&slices, pmin, pmax, TICK, 0.0);
 
     let full_upload = time(30, || {

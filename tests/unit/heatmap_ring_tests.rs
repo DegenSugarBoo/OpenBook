@@ -118,3 +118,16 @@ fn upload_and_paint_run_headless() {
         ring.paint(&painter, rect, 900.0, 1_600.0, 1_600.0, 99.0, 101.0);
     });
 }
+
+#[test]
+fn bucket_is_never_finer_than_a_pixel() {
+    // 2 price units over 200 px: one row must span at least 0.01 units.
+    let mut ring = HeatRing::new(16, 2048);
+    ring.set_view_height(200.0);
+    ring.sync(&[slice(1_000, 100.0, 1.0)], 99.0, 101.0, 0.001, 0.0);
+    assert!(ring.bucket() >= 2.0 / 200.0 - 1e-12, "{}", ring.bucket());
+    // Without the hint the grid is finer (about span * COVER / rows).
+    let mut free = HeatRing::new(16, 2048);
+    free.sync(&[slice(1_000, 100.0, 1.0)], 99.0, 101.0, 0.001, 0.0);
+    assert!(free.bucket() < ring.bucket());
+}

@@ -83,6 +83,9 @@ pub struct HeatRing {
     dirty_slots: Vec<usize>,
     scratch: Vec<(f32, f32)>,
     regrids: u64,
+    /// Height of the drawn heatmap in pixels (0 = unknown). Used to keep the
+    /// grid from being finer than the screen, which would alias under filtering.
+    view_px_h: f32,
 }
 
 impl HeatRing {
@@ -114,6 +117,24 @@ impl HeatRing {
             dirty_slots: Vec::new(),
             scratch: vec![(0.0, 0.0); rows],
             regrids: 0,
+            view_px_h: 0.0,
+        }
+    }
+
+    /// Tell the ring how tall the heatmap is on screen, in pixels. At regrid
+    /// time the bucket is then chosen so one row covers at least one pixel:
+    /// the texture is never minified, so thin walls cannot be skipped.
+    pub fn set_view_height(&mut self, px: f32) {
+        self.view_px_h = if px.is_finite() && px > 0.0 { px } else { 0.0 };
+    }
+
+    /// Ideal bucket size for a view spanning `span` price units, before snapping.
+    fn raw_bucket(&self, span: f64) -> f64 {
+        let by_cover = span * COVER / self.rows as f64;
+        if self.view_px_h > 0.0 {
+            by_cover.max(span / self.view_px_h as f64)
+        } else {
+            by_cover
         }
     }
 
@@ -161,7 +182,7 @@ impl HeatRing {
         if self.bucket <= 0.0 || tick != self.tick {
             return true;
         }
-        let raw = (price_max - price_min) * COVER / self.rows as f64;
+        let raw = self.raw_bucket(price_max - price_min);
         if raw > self.bucket * COARSEN_AT {
             return true;
         }
@@ -228,7 +249,7 @@ impl HeatRing {
     ) {
         self.tick = tick;
         self.min_qty = min_qty;
-        self.bucket = nice_bucket((price_max - price_min) * COVER / self.rows as f64, tick);
+        self.bucket = nice_bucket(self.raw_bucket(price_max - price_min), tick);
         let center = ((price_min + price_max) * 0.5 / self.bucket).round() * self.bucket;
         self.top = center + (self.rows / 2) as f64 * self.bucket;
         self.meta.clear();
@@ -423,10 +444,10 @@ impl HeatRing {
             }
             let image = ColorImage::new([self.cols, self.rows], pixels);
             match self.texture.as_mut() {
-                Some(t) => t.set(image, TextureOptions::NEAREST),
+                Some(t) => t.set(image, TextureOptions::LINEAR),
                 None => {
                     self.texture =
-                        Some(ctx.load_texture("heatmap_ring", image, TextureOptions::NEAREST))
+                        Some(ctx.load_texture("heatmap_ring", image, TextureOptions::LINEAR))
                 }
             }
             self.full_dirty = false;
@@ -447,7 +468,7 @@ impl HeatRing {
                 tex.set_partial(
                     [slot, 0],
                     ColorImage::new([1, self.rows], pixels),
-                    TextureOptions::NEAREST,
+                    TextureOptions::LINEAR,
                 );
             }
         }
