@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" alt="OpenBook: the order-flow terminal for every venue" width="800"></p>
+
 # OpenBook: a real-time order book viewer for crypto and RWA perps
 
 OpenBook is a native desktop app, written in pure Rust, for reading market microstructure live on **Binance** (USD-M, COIN-M, spot), **Bybit** (linear, inverse, spot) and **Hyperliquid** (including trade.xyz RWA perps), or on all of them combined.
