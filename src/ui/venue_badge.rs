@@ -43,25 +43,36 @@ pub fn venue_colour(venue: Venue) -> egui::Color32 {
 
 /// Paints the badge at the cursor, `height` points tall.
 pub fn venue_badge(ui: &mut egui::Ui, venue: Venue, height: f32) -> egui::Response {
+    let w = badge_width(ui.painter(), venue, height);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, height), egui::Sense::hover());
+    paint_badge(ui.painter(), rect.left_center(), venue, height);
+    resp.on_hover_text(venue.label())
+}
+
+pub fn badge_width(painter: &egui::Painter, venue: Venue, height: f32) -> f32 {
+    let font = egui::FontId::monospace(height * 0.62);
+    let galley = painter.layout_no_wrap(venue.short().to_string(), font, egui::Color32::WHITE);
+    galley.size().x + height * 0.6
+}
+
+/// Paints the badge with its left edge centred on `left`; returns its width.
+pub fn paint_badge(painter: &egui::Painter, left: egui::Pos2, venue: Venue, height: f32) -> f32 {
     let (fill, text) = colours(venue);
     let font = egui::FontId::monospace(height * 0.62);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(venue.short().to_string(), font, text);
+    let galley = painter.layout_no_wrap(venue.short().to_string(), font, text);
     let size = egui::vec2(galley.size().x + height * 0.6, height);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, height * 0.25, fill);
+    let rect = egui::Rect::from_min_size(egui::pos2(left.x, left.y - height / 2.0), size);
+    painter.rect_filled(rect, height * 0.25, fill);
     if venue_is_dark(venue) {
-        p.rect_stroke(
+        painter.rect_stroke(
             rect,
             height * 0.25,
             egui::Stroke::new(1.0, text.gamma_multiply(0.6)),
             egui::StrokeKind::Inside,
         );
     }
-    p.galley(rect.center() - galley.size() / 2.0, galley, text);
-    resp.on_hover_text(venue.label())
+    painter.galley(rect.center() - galley.size() / 2.0, galley, text);
+    size.x
 }
 
 fn venue_is_dark(venue: Venue) -> bool {

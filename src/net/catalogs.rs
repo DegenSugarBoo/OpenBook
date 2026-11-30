@@ -13,7 +13,7 @@ use super::binance::{Product, RestTicker24hr, TickerRow};
 use super::hyperliquid;
 use super::{backoff_ms, jitter, lock, OnData, Shutdown, Wake};
 use crate::market::Venue;
-use crate::models::{LiveTicker, PickerSharedState, PickerStatus, SymbolCatalogEntry};
+use crate::models::{PickerSharedState, PickerStatus, SymbolCatalogEntry};
 
 const REFRESH: Duration = Duration::from_secs(60);
 
@@ -223,20 +223,8 @@ async fn fetch_rows(venue: Venue) -> Result<Vec<CatalogRow>, String> {
             }
             Ok(rows)
         }
-        Venue::Combined => {
-            // Assets listed as USD-M perps; the combined symbol is the base.
-            let body = get("https://fapi.binance.com/fapi/v1/ticker/24hr").await?;
-            Ok(binance_rows(Product::Spot, &body)?
-                .into_iter()
-                .filter(|r| r.quote == "USDT")
-                .map(|r| CatalogRow {
-                    symbol: r.base.clone(),
-                    quote: "USD".into(),
-                    ..r
-                })
-                .collect())
-        }
-        Venue::BinanceUsdm => Err("USD-M uses the live ticker feed".into()),
+        // USD-M has its own live ticker feed; the combined venue reuses it.
+        Venue::BinanceUsdm | Venue::Combined => Err("uses the USD-M ticker feed".into()),
     }
 }
 
@@ -253,26 +241,17 @@ pub fn apply_catalog(state: &mut PickerSharedState, rows: Vec<CatalogRow>) -> bo
             quote_asset: r.quote.clone(),
         })
         .collect();
-    state.live_tickers = rows
-        .into_iter()
-        .map(|r| {
-            let change = if r.open_24h > 0.0 {
-                (r.last - r.open_24h) / r.open_24h * 100.0
-            } else {
-                0.0
-            };
-            (
-                r.symbol,
-                LiveTicker {
-                    last_price: r.last,
-                    open_24h: r.open_24h,
-                    change_pct_24h: change,
-                    quote_volume_24h: r.quote_volume,
-                    event_time_ms: super::http::now_ms(),
-                },
-            )
-        })
-        .collect();
+    // Update in place so each symbol keeps its recorded history.
+    let now = super::http::now_ms();
+    let live: std::collections::HashSet<&str> = rows.iter().map(|r| r.symbol.as_str()).collect();
+    state.live_tickers.retain(|k, _| live.contains(k.as_str()));
+    for r in &rows {
+        state
+            .live_tickers
+            .entry(r.symbol.clone())
+            .or_default()
+            .update(now, r.last, r.open_24h, r.quote_volume);
+    }
     state.ticker_epoch = state.ticker_epoch.wrapping_add(1);
     state.status = PickerStatus::Live;
     true

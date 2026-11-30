@@ -72,6 +72,7 @@ pub(super) fn summary(v: &mut [f32]) -> [f32; 4] {
 
 /// Dev aid: `OPENBOOK_SNAPSHOT=/path/out.ppm` saves one frame after
 /// `OPENBOOK_SNAPSHOT_SECS` (default 15) seconds, then quits.
+/// `OPENBOOK_SNAPSHOT_PICKER=query` opens the market picker first.
 pub(super) fn snapshot_tick(ctx: &eframe::egui::Context, started: Instant) {
     use eframe::egui::{ScreenshotCallback, ViewportCommand};
     use std::sync::atomic::{AtomicBool, Ordering};

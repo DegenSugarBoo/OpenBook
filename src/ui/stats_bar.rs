@@ -8,6 +8,7 @@ use super::heatmap_view::{compact_notional, compact_qty};
 use super::{format_price, StateSnapshot};
 use crate::metrics::{CvdPoint, MetricsSnapshot, BAND_BPS};
 use eframe::egui::{self, pos2, vec2, Color32, FontId, Rect, Sense, Stroke};
+use std::collections::HashMap;
 use std::time::Instant;
 
 const LABEL: Color32 = Color32::from_rgb(110, 118, 132);
@@ -16,7 +17,7 @@ const UP: Color32 = Color32::from_rgb(52, 211, 153);
 const DOWN: Color32 = Color32::from_rgb(251, 113, 133);
 const DIM: Color32 = Color32::from_rgb(70, 78, 92);
 const WARN: Color32 = Color32::from_rgb(251, 191, 36);
-const CHIP_BG: Color32 = Color32::from_rgb(17, 22, 30);
+const DIVIDER: Color32 = Color32::from_rgb(30, 37, 48);
 const TAU_GAUGE: f32 = 0.12;
 const FLASH_MS: f32 = 450.0;
 
@@ -27,6 +28,32 @@ pub(super) struct StatsBar {
     flash_at: Option<Instant>,
     imbalance: f32,
     buy_share: f32,
+    /// Market the tile widths belong to.
+    market: String,
+    /// Settled (inner, outer) width per tile; they only grow within a market.
+    widths: HashMap<&'static str, (f32, f32)>,
+}
+
+/// Tiles by importance: when the strip is too narrow the last ones are hidden
+/// rather than wrapped onto a second row.
+const PRIORITY: [&str; 11] = [
+    "MID",
+    "SPREAD",
+    "BOOK ±10bp",
+    "CVD 1m",
+    "FLOW 10s",
+    "OI",
+    "FUNDING",
+    "LIQ 5m",
+    "MICRO",
+    "OFI 10s",
+    "FEED",
+];
+
+struct Strip<'a> {
+    widths: &'a mut HashMap<&'static str, (f32, f32)>,
+    visible: Vec<&'static str>,
+    reserve: f32,
 }
 
 impl StatsBar {
@@ -38,6 +65,8 @@ impl StatsBar {
             flash_at: None,
             imbalance: 0.0,
             buy_share: 0.5,
+            market: String::new(),
+            widths: HashMap::new(),
         }
     }
 
@@ -78,8 +107,34 @@ impl StatsBar {
         let mut animating = (band.imbalance as f32 - self.imbalance).abs() > 1e-3
             || (share - self.buy_share).abs() > 1e-3;
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+        let market = format!("{}|{}", state.base_asset, state.tick_size);
+        if market != self.market {
+            // New market: every tile sizes itself afresh.
+            self.market = market;
+            self.widths.clear();
+        }
+        let present = |l: &str| match l {
+            "FUNDING" => state.mark.ts_ms > 0,
+            "OI" => state.oi_notional > 0.0,
+            _ => true,
+        };
+        let avail = ui.available_width();
+        let mut used = 0.0;
+        let mut visible = Vec::new();
+        for l in PRIORITY.into_iter().filter(|l| present(l)) {
+            let w = self.widths.get(l).map_or(90.0, |w| w.1);
+            if used + w <= avail {
+                used += w;
+                visible.push(l);
+            }
+        }
+        let mut strip = Strip {
+            widths: &mut self.widths,
+            visible,
+            reserve: 0.0,
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
             // MID with tick flash.
             let flash = self
@@ -90,15 +145,14 @@ impl StatsBar {
             animating |= flash > 0.0;
             let base = if self.flash_up { UP } else { DOWN };
             let mid_color = lerp(VALUE, base, 0.35 + 0.65 * flash);
-            chip(ui, "MID", |ui| {
+            strip.tile(ui, "MID", |ui| {
                 mono(ui, &format_price(mid, state.price_decimals), mid_color, 14.0);
-                if flash > 0.0 {
-                    mono(ui, if self.flash_up { "▲" } else { "▼" }, base.gamma_multiply(flash), 11.0);
-                }
+                // Always laid out so the chip's width never changes with the flash.
+                mono(ui, if self.flash_up { "▲" } else { "▼" }, base.gamma_multiply(flash), 11.0);
             })
             .on_hover_text("Mid price; flashes on every change");
 
-            chip(ui, "SPREAD", |ui| {
+            strip.tile(ui, "SPREAD", |ui| {
                 if m.touch.valid {
                     mono(ui, &format!("{:.0}t", m.touch.spread_ticks), VALUE, 12.0);
                     mono(ui, &format!("{:.2}bp", m.touch.spread_bps), LABEL, 11.0);
@@ -108,7 +162,7 @@ impl StatsBar {
             })
             .on_hover_text("Best ask − best bid, in ticks and basis points of mid");
 
-            chip(ui, "MICRO", |ui| {
+            strip.tile(ui, "MICRO", |ui| {
                 let v = m.touch.micro_minus_mid_bps;
                 mono(ui, &format!("{v:+.2}bp"), signed_color(v, 0.05), 12.0);
             })
@@ -117,14 +171,14 @@ impl StatsBar {
                  positive = more size bid than offered, pressure up.",
             );
 
-            chip(ui, "BOOK ±10bp", |ui| {
+            strip.tile(ui, "BOOK ±10bp", |ui| {
                 gauge(ui, self.imbalance * 0.5 + 0.5, 70.0);
                 let pct = self.imbalance * 100.0;
                 mono(ui, &format!("{pct:+.0}%"), signed_color(pct as f64, 5.0), 12.0);
             })
             .on_hover_ui(|ui| band_tooltip(ui, m));
 
-            chip(ui, "CVD 1m", |ui| {
+            strip.tile(ui, "CVD 1m", |ui| {
                 let (delta, series) = cvd_window(&m.cvd_series, 60_000);
                 mono(ui, &signed_notional(delta), signed_color(delta, 1.0), 12.0);
                 sparkline(ui, series, 64.0);
@@ -136,7 +190,7 @@ impl StatsBar {
                 compact_qty(m.cvd_qty)
             ));
 
-            chip(ui, "FLOW 10s", |ui| {
+            strip.tile(ui, "FLOW 10s", |ui| {
                 mono(ui, &format!("{:.0}/s", flow.trades_per_sec), VALUE, 12.0);
                 gauge(ui, self.buy_share, 44.0);
                 mono(ui, &format!("{:.0}% buy", self.buy_share * 100.0), LABEL, 11.0);
@@ -149,7 +203,7 @@ impl StatsBar {
                 compact_notional(flow.avg_trade_notional)
             ));
 
-            chip(ui, "OFI 10s", |ui| {
+            strip.tile(ui, "OFI 10s", |ui| {
                 let v = m.ofi[0].ofi_norm;
                 mono(ui, &format!("{v:+.2}"), signed_color(v, 0.1), 12.0);
             })
@@ -163,7 +217,7 @@ impl StatsBar {
             if state.mark.ts_ms > 0 {
                 let rate = state.mark.funding_rate * 100.0;
                 let to_next = state.mark.next_funding_ms.saturating_sub(state.mark.ts_ms) / 1000;
-                chip(ui, "FUNDING", |ui| {
+                strip.tile(ui, "FUNDING", |ui| {
                     mono(ui, &format!("{rate:+.4}%"), signed_color(rate, 0.01), 12.0);
                     mono(
                         ui,
@@ -188,7 +242,7 @@ impl StatsBar {
             }
 
             if state.oi_notional > 0.0 {
-                chip(ui, "OI", |ui| {
+                strip.tile(ui, "OI", |ui| {
                     mono(ui, &compact_notional(state.oi_notional), VALUE, 12.0);
                     if let Some(d) = state.oi_delta_5m {
                         mono(ui, &format!("{:+.2}%", d * 100.0), signed_color(d, 0.0005), 11.0);
@@ -200,7 +254,8 @@ impl StatsBar {
                 );
             }
 
-            chip(ui, "LIQ 5m", |ui| {
+            strip.reserve(ui, "L $99.9M S $99.9M");
+            strip.tile(ui, "LIQ 5m", |ui| {
                 let l = m.liq[1];
                 if l.count == 0 {
                     mono(ui, "—", DIM, 12.0);
@@ -212,7 +267,8 @@ impl StatsBar {
             .on_hover_text("Forced liquidations: L = longs liquidated (forced sells), S = shorts");
 
             let lat = m.latency;
-            chip(ui, "FEED", |ui| {
+            strip.reserve(ui, "999ms p95 999");
+            strip.tile(ui, "FEED", |ui| {
                 let (text, color) = if lat.stale {
                     (format!("STALE {:.1}s", lat.since_last_depth_ms as f64 / 1e3), DOWN)
                 } else if lat.valid {
@@ -238,33 +294,63 @@ impl StatsBar {
     }
 }
 
-fn chip(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    // A frame takes all the width it is offered, so the wrapped row can't
-    // see that it won't fit. Wrap by hand using the width it had last frame.
-    let width_id = ui.make_persistent_id(("stats_chip_w", label));
-    let last_w: f32 = ui.ctx().data(|d| d.get_temp(width_id)).unwrap_or(0.0);
-    // `available_width` reports the whole row inside a wrapped layout, so
-    // measure from the cursor to the panel's clip edge instead.
-    let room = ui.clip_rect().right() - 6.0 - ui.cursor().left();
-    if last_w > 0.0 && room < last_w && ui.cursor().left() > ui.max_rect().left() + 1.0 {
-        ui.end_row();
+impl Strip<'_> {
+    /// Body width the next tile keeps room for, so a value that appears later
+    /// (the first liquidation, a slow feed) doesn't widen it.
+    fn reserve(&mut self, ui: &egui::Ui, template: &str) {
+        self.reserve = ui
+            .painter()
+            .layout_no_wrap(template.into(), FontId::monospace(12.0), VALUE)
+            .size()
+            .x;
     }
-    let resp = egui::Frame::new()
-        .fill(CHIP_BG)
-        .corner_radius(6.0)
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 37, 48)))
-        .inner_margin(egui::Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(egui::RichText::new(label).color(LABEL).size(9.5).strong());
-                body(ui);
-            });
-        })
-        .response;
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(width_id, resp.rect.width()));
-    resp.interact(Sense::hover())
+
+    /// A label over its value, with a hairline divider on the right. Hidden
+    /// tiles take no space.
+    fn tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &'static str,
+        body: impl FnOnce(&mut egui::Ui),
+    ) -> egui::Response {
+        let reserve = std::mem::take(&mut self.reserve);
+        if !self.visible.contains(&label) {
+            return ui.allocate_response(egui::Vec2::ZERO, Sense::hover());
+        }
+        let (inner_w, outer_w) = self.widths.get(label).copied().unwrap_or((0.0, 0.0));
+        let mut content_w = 0.0;
+        let resp = egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(12, 2))
+            .show(ui, |ui| {
+                let r = ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 1.0);
+                    ui.set_min_width(inner_w);
+                    ui.label(egui::RichText::new(label).color(LABEL).size(9.0));
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(18.0);
+                        body(ui);
+                        if ui.min_rect().width() < reserve {
+                            ui.set_min_width(reserve);
+                        }
+                    });
+                });
+                content_w = r.response.rect.width();
+            })
+            .response;
+        let x = resp.rect.right();
+        ui.painter().line_segment(
+            [
+                pos2(x, resp.rect.top() + 6.0),
+                pos2(x, resp.rect.bottom() - 6.0),
+            ],
+            Stroke::new(1.0_f32, DIVIDER),
+        );
+        self.widths.insert(
+            label,
+            (inner_w.max(content_w), outer_w.max(resp.rect.width())),
+        );
+        resp.interact(Sense::hover())
+    }
 }
 
 fn mono(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) {

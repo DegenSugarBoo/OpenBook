@@ -118,8 +118,12 @@ impl FlowView {
             return;
         }
         let (rect, resp) = ui.allocate_exact_size(rest, Sense::hover());
-        let span_end = m.now_ms.max(m.cvd_series.last().map_or(0, |p| p.ts_ms));
-        self.draw_sweeps(ui, rect, &resp, &m.sweeps, span_end, state.price_decimals);
+        // Same time axis as the heatmap when it shows this market; otherwise
+        // the full history the heatmap would hold.
+        let now = m.now_ms.max(m.cvd_series.last().map_or(0, |p| p.ts_ms)) as f64;
+        let (t0, t1) = super::heatmap_view::time_axis_for(ui.ctx(), state)
+            .unwrap_or((now - crate::micro::SWEEP_HISTORY_MS as f64, now));
+        self.draw_sweeps(ui, rect, &resp, &m.sweeps, (t0, t1), state.price_decimals);
     }
 
     fn draw_sweeps(
@@ -128,7 +132,7 @@ impl FlowView {
         rect: Rect,
         resp: &egui::Response,
         sweeps: &[SweepSample],
-        now_ms: u64,
+        (t0, t1): (f64, f64),
         decimals: usize,
     ) {
         let painter = ui.painter_at(rect);
@@ -136,7 +140,9 @@ impl FlowView {
         let visible: Vec<&SweepSample> = sweeps
             .iter()
             .filter(|s| {
-                (self.show_normal || s.regime != SweepRegime::Normal)
+                (s.ts_ms as f64) >= t0
+                    && (s.ts_ms as f64) <= t1
+                    && (self.show_normal || s.regime != SweepRegime::Normal)
                     && s.fill_notional >= self.min_notional
             })
             .collect();
@@ -150,8 +156,6 @@ impl FlowView {
             );
             return;
         }
-        let t1 = now_ms as f64;
-        let t0 = t1 - crate::micro::SWEEP_WINDOW_MS as f64;
         let max_bps = visible
             .iter()
             .map(|s| s.price_move_bps)

@@ -288,6 +288,8 @@ impl HeatmapView {
         let window = self.shown.window_ms.min(span_ms).max(MIN_WINDOW_MS);
         let t1 = now - self.shown.offset_ms;
         let t0 = t1 - window;
+        // Other time charts (the sweeps chart) follow this window.
+        publish_time_axis(ui.ctx(), state, t0, t1);
         let pmax = self.shown.center + self.shown.range * 0.5;
         let pmin = self.shown.center - self.shown.range * 0.5;
 
@@ -1024,6 +1026,43 @@ impl HeatmapView {
             self.target.center = state.mid_price;
         }
     }
+}
+
+/// The heatmap's visible time window for a market, shared with other charts.
+#[derive(Clone)]
+pub struct TimeAxis {
+    pub market: String,
+    pub t0: f64,
+    pub t1: f64,
+}
+
+fn axis_id() -> egui::Id {
+    egui::Id::unique("heatmap_time_axis")
+}
+
+/// Key that tells two snapshots of the same market apart from others.
+pub fn market_key(state: &StateSnapshot) -> String {
+    format!(
+        "{}|{}|{}",
+        state.base_asset,
+        state.tick_size,
+        state.sources.len()
+    )
+}
+
+fn publish_time_axis(ctx: &egui::Context, state: &StateSnapshot, t0: f64, t1: f64) {
+    let axis = TimeAxis {
+        market: market_key(state),
+        t0,
+        t1,
+    };
+    ctx.data_mut(|d| d.insert_temp(axis_id(), axis));
+}
+
+/// The heatmap's time window if it shows the same market as `state`.
+pub fn time_axis_for(ctx: &egui::Context, state: &StateSnapshot) -> Option<(f64, f64)> {
+    let axis: TimeAxis = ctx.data(|d| d.get_temp(axis_id()))?;
+    (axis.market == market_key(state)).then_some((axis.t0, axis.t1))
 }
 
 struct Mapping {

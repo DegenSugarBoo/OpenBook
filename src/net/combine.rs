@@ -116,6 +116,8 @@ struct Source {
 /// What one read of a source produced.
 struct Read {
     live: bool,
+    status: String,
+    mid: f64,
     tick: Option<f64>,
     bids: Vec<Level>,
     asks: Vec<Level>,
@@ -197,8 +199,14 @@ impl Combiner {
             .cloned()
             .collect();
         src.seen_liqs = st.liquidation_total;
+        let mid = match (book.best_bid(), book.best_ask()) {
+            (Some((b, _)), Some((a, _))) => (a + b) / 2.0,
+            _ => 0.0,
+        };
         Read {
             live,
+            status: st.status_msg.clone(),
+            mid,
             tick: st.instrument.as_ref().map(|i| i.tick_size),
             bids,
             asks,
@@ -235,8 +243,21 @@ impl Combiner {
                 lot_size: 0.0,
                 contract_size: 1.0,
             }));
-            // Books were bucketed on the old tick; take them again next pass.
-            return Vec::new();
+            // Books were bucketed on the old tick; take them again next pass,
+            // but publish who is connected so the UI can list the venues.
+            return self
+                .sources
+                .iter()
+                .zip(&reads)
+                .map(|(s, r)| SourceBook {
+                    id: s.id.clone(),
+                    live: r.live,
+                    status: r.status.clone(),
+                    mid: r.mid,
+                    bids: Arc::default(),
+                    asks: Arc::default(),
+                })
+                .collect();
         }
 
         let n_live = reads.iter().filter(|r| r.live).count();
@@ -247,6 +268,8 @@ impl Combiner {
             .map(|(s, r)| SourceBook {
                 id: s.id.clone(),
                 live: r.live,
+                status: r.status.clone(),
+                mid: r.mid,
                 bids: Arc::new(r.bids.clone()),
                 asks: Arc::new(r.asks.clone()),
             })

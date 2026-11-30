@@ -43,13 +43,13 @@ pub fn apply_rows(
         if !valid.contains(&row.symbol) {
             continue;
         }
-        let pct = row.change_pct_24h();
         let live = state.live_tickers.entry(row.symbol).or_default();
-        live.last_price = row.last_price;
-        live.open_24h = row.open_24h;
-        live.change_pct_24h = pct;
-        live.quote_volume_24h = row.quote_volume_24h;
-        live.event_time_ms = row.event_time_ms;
+        live.update(
+            row.event_time_ms,
+            row.last_price,
+            row.open_24h,
+            row.quote_volume_24h,
+        );
         changed = true;
     }
     if changed {

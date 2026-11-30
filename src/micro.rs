@@ -15,6 +15,10 @@ pub enum BurstDirection {
 /// Rolling window for sweep aggregates (exchange ms).
 pub const SWEEP_WINDOW_MS: u64 = 180_000;
 const SWEEP_MAX_SAMPLES: usize = 10_000;
+/// Sweeps kept for the chart: as much history as the heatmap, so both share
+/// one time axis.
+pub const SWEEP_HISTORY_MS: u64 = crate::models::HISTORY_MAX_AGE_MS;
+const SWEEP_HISTORY_MAX: usize = 20_000;
 /// Levels per side kept in each book snapshot.
 const SWEEP_SNAP_LEVELS: usize = 512;
 const SWEEP_RING: usize = 8;
@@ -150,6 +154,8 @@ fn clamp_tiny(v: f64) -> f64 {
 #[derive(Clone, Debug)]
 pub struct SweepWindow {
     samples: VecDeque<SweepSample>,
+    /// Longer record for the chart; the aggregates use `samples` only.
+    history: VecDeque<SweepSample>,
     agg: SweepAgg,
     window_ms: u64,
     cap: usize,
@@ -159,6 +165,7 @@ impl SweepWindow {
     pub fn new(window_ms: u64, cap: usize) -> Self {
         Self {
             samples: VecDeque::new(),
+            history: VecDeque::new(),
             agg: SweepAgg::default(),
             window_ms,
             cap: cap.max(1),
@@ -167,6 +174,10 @@ impl SweepWindow {
 
     pub fn push(&mut self, s: SweepSample) {
         self.samples.push_back(s);
+        self.history.push_back(s);
+        while self.history.len() > SWEEP_HISTORY_MAX {
+            self.history.pop_front();
+        }
         self.agg.apply(&s, true);
         while self.samples.len() > self.cap {
             self.pop_front();
@@ -178,6 +189,10 @@ impl SweepWindow {
         let cutoff = now_ms.saturating_sub(self.window_ms);
         while self.samples.front().is_some_and(|f| f.ts_ms < cutoff) {
             self.pop_front();
+        }
+        let cutoff = now_ms.saturating_sub(SWEEP_HISTORY_MS);
+        while self.history.front().is_some_and(|f| f.ts_ms < cutoff) {
+            self.history.pop_front();
         }
     }
 
@@ -198,8 +213,13 @@ impl SweepWindow {
         &self.samples
     }
 
+    pub fn history(&self) -> &VecDeque<SweepSample> {
+        &self.history
+    }
+
     pub fn clear(&mut self) {
         self.samples.clear();
+        self.history.clear();
         self.agg = SweepAgg::default();
     }
 }
@@ -328,6 +348,11 @@ impl SweepEngine {
 
     pub fn samples(&self) -> &VecDeque<SweepSample> {
         self.window.samples()
+    }
+
+    /// Up to `SWEEP_HISTORY_MS` of sweeps, for the chart.
+    pub fn history(&self) -> &VecDeque<SweepSample> {
+        self.window.history()
     }
 
     pub fn agg(&self) -> SweepAgg {

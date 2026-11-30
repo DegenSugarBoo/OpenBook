@@ -1,8 +1,6 @@
 use crate::market::{MarketId, Venue};
 use crate::markets::Markets;
-use crate::models::{
-    DepthSlice, MarketImpact, PickerSharedState, PickerStatus, SharedState, HISTORY_MAX_AGE_MS,
-};
+use crate::models::{DepthSlice, MarketImpact, PickerSharedState, SharedState, HISTORY_MAX_AGE_MS};
 use crate::spawn_ticker_task;
 use crate::workspace::{
     build_default_tree, ensure_all_panes, migrate_legacy_prefs, migrate_v1_store,
@@ -20,6 +18,8 @@ mod flow_view;
 mod frame_probe;
 mod heatmap_view;
 mod ladder_view;
+mod picker;
+mod sources_strip;
 mod stats_bar;
 mod tape_view;
 mod venue_badge;
@@ -29,30 +29,9 @@ const BID_BRIGHT: egui::Color32 = egui::Color32::from_rgb(50, 255, 100);
 const ASK_COLOR: egui::Color32 = egui::Color32::from_rgb(220, 50, 50);
 const ASK_BRIGHT: egui::Color32 = egui::Color32::from_rgb(255, 80, 80);
 const AMBER_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 180, 70);
-const PICKER_MAX_ROWS: usize = 8;
 const REPAINT_MS_IDLE: u64 = 66;
 const REPAINT_MS_ACTIVE: u64 = 16;
 const INTERACTION_DECAY_MS: u64 = 200;
-/// Converts axis drag pixels into the wheel-delta units `wheel_zoom_factor` expects.
-
-// Temporary perf instrumentation for FPS/rebuild benchmarking.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PickerSortMode {
-    Volume,
-    Change,
-    Alphabetical,
-}
-
-#[derive(Clone, Debug)]
-struct PickerRow {
-    symbol: String,
-    base_asset: String,
-    last_price: f64,
-    change_pct: f64,
-    quote_volume: f64,
-    fuzzy_score: i32,
-}
-
 /// Aggregate book levels into ladder buckets using integer tick indexes.
 /// Bids round down and asks round up to the bucket, so the ladder never looks crossed.
 /// Returns at most `max_rows` rows, best price first (bids descending, asks ascending).
@@ -183,14 +162,7 @@ pub struct OrderBookApp {
     /// Catalog per venue, started the first time the venue is picked.
     picker_feeds: HashMap<Venue, Arc<Mutex<PickerSharedState>>>,
     picker_shutdowns: Vec<crate::net::ShutdownHandle>,
-    symbol_input: String,
-    picker_open: bool,
-    picker_query: String,
-    picker_selected_idx: usize,
-    picker_sort_mode: PickerSortMode,
-    picker_last_epoch: u64,
-    picker_last_query: String,
-    picker_filtered: Vec<PickerRow>,
+    picker: picker::Picker,
     impact_notional_usd: f64,
     impact_notional_input: String,
     impact_side_is_buy: bool,
@@ -356,6 +328,18 @@ impl OrderBookApp {
             persist_layout_store_on_next_frame,
         );
         app.on_data = Some(on_data);
+        // Every catalog runs from launch so the picker's lookbacks have
+        // history by the time it is opened.
+        for v in Venue::ALL {
+            app.ensure_feed(v);
+        }
+        let primary = app.markets.primary().venue;
+        app.set_picker_venue(primary);
+        // Dev aid for snapshots: open the picker on start with this query.
+        if let Some(q) = std::env::var_os("OPENBOOK_SNAPSHOT_PICKER") {
+            app.picker.open_fresh();
+            app.picker.query = q.to_string_lossy().into_owned();
+        }
         app
     }
 
@@ -372,7 +356,6 @@ impl OrderBookApp {
         active_profile_idx: usize,
         persist_layout_store_on_next_frame: bool,
     ) -> Self {
-        let symbol_input = markets.primary().symbol.clone();
         let picker_venue = markets.primary().venue;
         let mut picker_feeds = HashMap::new();
         picker_feeds.insert(Venue::BinanceUsdm, Arc::clone(&picker_state));
@@ -385,14 +368,7 @@ impl OrderBookApp {
             pane_rendered: HashMap::new(),
             picker_state,
             ticker_shutdown,
-            symbol_input,
-            picker_open: false,
-            picker_query: String::new(),
-            picker_selected_idx: 0,
-            picker_sort_mode: PickerSortMode::Volume,
-            picker_last_epoch: 0,
-            picker_last_query: String::new(),
-            picker_filtered: Vec::new(),
+            picker: picker::Picker::new(),
             impact_notional_usd: 10_000.0,
             impact_notional_input: "10000".to_string(),
             impact_side_is_buy: true,
@@ -421,25 +397,33 @@ impl OrderBookApp {
         }
     }
 
-    fn reconnect(&mut self) {
-        if !self.picker_query.trim().is_empty() {
-            self.symbol_input = self.picker_query.trim().to_string();
-        }
-
-        let typed = self.symbol_input.trim();
+    /// Opens `id` as the primary market (restarting it if it already is),
+    /// using the catalog's spelling of the symbol.
+    fn open_market(&mut self, id: MarketId) {
+        let typed = id.symbol.trim();
         let typed = if typed.is_empty() {
-            self.picker_venue.default_symbol()
+            id.venue.default_symbol()
         } else {
             typed
         };
-        // Use the catalog's spelling (Hyperliquid names are case-sensitive).
-        let symbol = crate::net::lock(&self.picker_state)
-            .catalog
-            .iter()
-            .find(|e| e.symbol.eq_ignore_ascii_case(typed))
-            .map(|e| e.symbol.clone())
-            .unwrap_or_else(|| typed.to_string());
-        let id = MarketId::new(self.picker_venue, &symbol);
+        let symbol = if id.venue == Venue::Combined {
+            typed.to_uppercase()
+        } else {
+            self.picker_feeds
+                .get(&id.venue)
+                .and_then(|f| {
+                    crate::net::lock(f)
+                        .catalog
+                        .iter()
+                        .find(|e| e.symbol.eq_ignore_ascii_case(typed))
+                        .map(|e| e.symbol.clone())
+                })
+                .unwrap_or_else(|| typed.to_string())
+        };
+        let id = MarketId::new(id.venue, &symbol);
+        self.picker.remember(&id);
+        self.picker.open = false;
+        self.picker.query.clear();
         if &id == self.markets.primary() {
             // Same market: start over from a fresh feed.
             self.markets.restart(&id);
@@ -536,113 +520,29 @@ impl OrderBookApp {
         }
     }
 
-    fn recompute_picker_list(&mut self) {
-        let state = self.picker_state.lock().unwrap();
-        let query = self.picker_query.trim().to_uppercase();
-
-        let mut rows: Vec<PickerRow> = Vec::with_capacity(state.catalog.len());
-        for entry in &state.catalog {
-            let sym = entry.symbol.to_uppercase();
-            let base = entry.base_asset.to_uppercase();
-            let score = if query.is_empty() {
-                0
-            } else if sym.starts_with(&query) {
-                100
-            } else if base.starts_with(&query) {
-                90
-            } else if sym.contains(&query) {
-                70
-            } else if base.contains(&query) {
-                60
-            } else {
-                let mut qi = query.chars().peekable();
-                for ch in sym.chars() {
-                    if qi.peek() == Some(&ch) {
-                        qi.next();
-                    }
-                }
-                if qi.peek().is_none() {
-                    30
-                } else {
-                    -1
-                }
-            };
-
-            if !query.is_empty() && score < 0 {
-                continue;
-            }
-
-            let ticker = state.live_tickers.get(&entry.symbol);
-            rows.push(PickerRow {
-                symbol: entry.symbol.clone(),
-                base_asset: entry.base_asset.clone(),
-                last_price: ticker.map(|t| t.last_price).unwrap_or(0.0),
-                change_pct: ticker.map(|t| t.change_pct_24h).unwrap_or(0.0),
-                quote_volume: ticker.map(|t| t.quote_volume_24h).unwrap_or(0.0),
-                fuzzy_score: score,
-            });
-        }
-
-        rows.sort_by(|a, b| {
-            if !query.is_empty() {
-                let score_cmp = b.fuzzy_score.cmp(&a.fuzzy_score);
-                if score_cmp != std::cmp::Ordering::Equal {
-                    return score_cmp;
-                }
-            }
-            match self.picker_sort_mode {
-                PickerSortMode::Volume => b
-                    .quote_volume
-                    .partial_cmp(&a.quote_volume)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-                PickerSortMode::Change => b
-                    .change_pct
-                    .partial_cmp(&a.change_pct)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-                PickerSortMode::Alphabetical => a.symbol.cmp(&b.symbol),
-            }
-        });
-
-        rows.truncate(PICKER_MAX_ROWS);
-
-        self.picker_last_epoch = state.ticker_epoch;
-        self.picker_last_query = self.picker_query.clone();
-        drop(state);
-        self.picker_filtered = rows;
-        if self.picker_selected_idx >= self.picker_filtered.len() {
-            self.picker_selected_idx = self.picker_filtered.len().saturating_sub(1);
-        }
-    }
-
-    /// Points the picker at `venue`, starting its catalog feed if needed.
-    fn set_picker_venue(&mut self, venue: Venue) {
-        if venue == self.picker_venue {
-            return;
-        }
-        self.picker_venue = venue;
-        let state = self.picker_feeds.entry(venue).or_insert_with(|| {
+    /// Starts `venue`'s catalog feed if it isn't running. The combined venue
+    /// lists the USD-M catalog, so it shares that feed.
+    fn ensure_feed(&mut self, venue: Venue) -> Arc<Mutex<PickerSharedState>> {
+        let venue = if venue == Venue::Combined {
+            Venue::BinanceUsdm
+        } else {
+            venue
+        };
+        let on_data = self.on_data.clone();
+        let shutdowns = &mut self.picker_shutdowns;
+        Arc::clone(self.picker_feeds.entry(venue).or_insert_with(|| {
             let state = Arc::new(Mutex::new(PickerSharedState::new()));
             let (handle, shutdown) = crate::net::ShutdownHandle::new();
-            crate::net::spawn_catalog_task(
-                venue,
-                Arc::clone(&state),
-                shutdown,
-                self.on_data.clone(),
-            );
-            self.picker_shutdowns.push(handle);
+            crate::net::spawn_catalog_task(venue, Arc::clone(&state), shutdown, on_data);
+            shutdowns.push(handle);
             state
-        });
-        self.picker_state = Arc::clone(state);
-        self.picker_query.clear();
-        self.picker_selected_idx = 0;
-        self.picker_last_epoch = u64::MAX;
-        self.recompute_picker_list();
+        }))
     }
 
-    fn select_symbol_for_reconnect(&mut self, symbol: &str) {
-        self.picker_query = symbol.to_string();
-        self.symbol_input = self.picker_query.clone();
-        self.picker_open = false;
+    /// Points the picker at `venue`, keeping the query.
+    fn set_picker_venue(&mut self, venue: Venue) {
+        self.picker_venue = venue;
+        self.picker_state = self.ensure_feed(venue);
     }
 
     fn pane_visible(&self, pane: PaneKind) -> bool {
@@ -770,13 +670,11 @@ impl eframe::App for OrderBookApp {
             }
         }
 
-        let popup_id = egui::Id::unique("symbol_picker_popup");
         let mut picker_input_rect: Option<egui::Rect> = None;
-        let mut picker_popup_rect: Option<egui::Rect> = None;
-        let mut symbol_has_focus = false;
-        let mut trigger_reconnect = false;
+        let mut focus_search = false;
+        let mut search_focused = false;
+        let mut pick: Option<MarketId> = None;
         let mut reset_layout = false;
-        let mut picker_force_recompute = false;
         let mut load_profile_idx: Option<usize> = None;
         let mut save_layout = false;
         let mut open_save_as = false;
@@ -797,52 +695,52 @@ impl eframe::App for OrderBookApp {
 
                 ui.separator();
 
-                let mut venue_pick = None;
-                egui::ComboBox::from_id_salt("picker_venue")
-                    .selected_text(self.picker_venue.label())
-                    .width(150.0)
-                    .show_ui(ui, |ui| {
-                        for v in Venue::ALL {
-                            ui.horizontal(|ui| {
-                                venue_badge::venue_badge(ui, v, 16.0);
-                                if ui
-                                    .selectable_label(v == self.picker_venue, v.label())
-                                    .clicked()
-                                {
-                                    venue_pick = Some(v);
-                                }
-                            });
-                        }
-                    });
-                if let Some(v) = venue_pick {
-                    self.set_picker_venue(v);
-                    self.picker_open = true;
-                    picker_force_recompute = true;
+                // Market picker: badge + search field; the popup does the rest.
+                let primary = self.markets.primary().clone();
+                if venue_badge::venue_badge(ui, primary.venue, 18.0)
+                    .interact(egui::Sense::click())
+                    .on_hover_text(format!("{}: click to pick a market", primary.venue.label()))
+                    .clicked()
+                {
+                    self.set_picker_venue(primary.venue);
+                    self.picker.open_fresh();
+                    focus_search = true;
                 }
-                venue_badge::venue_badge(ui, self.picker_venue, 18.0);
+                let hint = if self.picker.open {
+                    format!("Search {}…", self.picker_venue.label())
+                } else {
+                    primary.symbol.clone()
+                };
                 let sym_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.picker_query)
-                        .desired_width(120.0)
+                    egui::TextEdit::singleline(&mut self.picker.query)
+                        .id(egui::Id::unique("market_search"))
+                        .desired_width(150.0)
                         .font(egui::TextStyle::Monospace)
-                        .hint_text(self.picker_venue.example_symbol()),
+                        .lock_focus(true)
+                        .hint_text(egui::RichText::new(hint).color(if self.picker.open {
+                            egui::Color32::GRAY
+                        } else {
+                            egui::Color32::from_rgb(226, 232, 240)
+                        })),
                 );
                 picker_input_rect = Some(sym_resp.rect);
-                symbol_has_focus = sym_resp.has_focus();
-
-                if sym_resp.gained_focus() || sym_resp.changed() {
-                    self.picker_open = true;
-                }
-                if sym_resp.gained_focus() {
-                    picker_force_recompute = true;
+                if sym_resp.gained_focus() && !self.picker.open {
+                    self.set_picker_venue(primary.venue);
+                    self.picker.open_fresh();
                 }
                 if sym_resp.changed() {
-                    self.picker_selected_idx = 0;
-                    picker_force_recompute = true;
+                    self.picker.open = true;
                 }
-
-                if ui.button("▶ Connect").clicked() {
-                    trigger_reconnect = true;
-                    self.picker_open = false;
+                if focus_search {
+                    sym_resp.request_focus();
+                }
+                search_focused = sym_resp.has_focus();
+                if ui
+                    .button("⟳")
+                    .on_hover_text("Reconnect this market")
+                    .clicked()
+                {
+                    pick = Some(primary.clone());
                 }
 
                 ui.separator();
@@ -1185,286 +1083,54 @@ impl eframe::App for OrderBookApp {
             }
         }
 
-        let needs_recompute = {
-            let picker_state = self.picker_state.lock().unwrap();
-            self.picker_query != self.picker_last_query
-                || (self.picker_open && picker_state.ticker_epoch != self.picker_last_epoch)
-        };
-        if picker_force_recompute || needs_recompute {
-            self.recompute_picker_list();
-        }
-
-        if self.picker_open {
-            let max_idx = self.picker_filtered.len().saturating_sub(1);
-            let mut selected_idx = self.picker_selected_idx.min(max_idx);
-            let mut down_pressed = false;
-            let mut up_pressed = false;
-            let mut enter_pressed = false;
-            let mut escape_pressed = false;
-            ctx.input(|i| {
-                down_pressed = i.key_pressed(egui::Key::ArrowDown);
-                up_pressed = i.key_pressed(egui::Key::ArrowUp);
-                enter_pressed = i.key_pressed(egui::Key::Enter);
-                escape_pressed = i.key_pressed(egui::Key::Escape);
-            });
-            if down_pressed {
-                selected_idx = (selected_idx + 1).min(max_idx);
-            }
-            if up_pressed {
-                selected_idx = selected_idx.saturating_sub(1);
-            }
-            self.picker_selected_idx = selected_idx;
-
-            if escape_pressed {
-                self.picker_open = false;
-            } else if enter_pressed {
-                if self.picker_filtered.is_empty() {
-                    self.picker_open = false;
-                    trigger_reconnect = true;
-                } else {
-                    let symbol = self.picker_filtered[self.picker_selected_idx.min(max_idx)]
-                        .symbol
-                        .clone();
-                    self.select_symbol_for_reconnect(&symbol);
-                    trigger_reconnect = true;
+        if self.picker.open {
+            let state_arc = Arc::clone(&self.picker_state);
+            let st = crate::net::lock(&state_arc);
+            self.picker.refresh(self.picker_venue, &st);
+            let mut action = if search_focused {
+                self.picker.keys(ctx, self.picker_venue)
+            } else {
+                picker::Action::None
+            };
+            let mut popup_rect = None;
+            if let Some(anchor) = picker_input_rect {
+                let (a, rect) = self.picker.show(ctx, anchor, self.picker_venue, &st);
+                popup_rect = Some(rect);
+                if !matches!(a, picker::Action::None) {
+                    action = a;
                 }
             }
-        }
-
-        if !self.picker_open && symbol_has_focus && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-            trigger_reconnect = true;
-        }
-
-        if self.picker_open {
-            if let Some(input_rect) = picker_input_rect {
-                let popup_response = egui::Area::new(popup_id)
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(egui::pos2(input_rect.left(), input_rect.bottom() + 2.0))
-                    .show(ctx, |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.set_min_width(500.0);
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Sort:")
-                                        .color(egui::Color32::GRAY)
-                                        .small(),
-                                );
-                                for (mode, label) in [
-                                    (PickerSortMode::Volume, "Vol"),
-                                    (PickerSortMode::Change, "Chg"),
-                                    (PickerSortMode::Alphabetical, "ABC"),
-                                ] {
-                                    let text = if self.picker_sort_mode == mode {
-                                        egui::RichText::new(label).strong().color(AMBER_COLOR)
-                                    } else {
-                                        egui::RichText::new(label).color(egui::Color32::GRAY)
-                                    };
-                                    if ui.add(egui::Button::new(text).frame(false)).clicked() {
-                                        self.picker_sort_mode = mode;
-                                        self.recompute_picker_list();
-                                    }
-                                }
-
-                                let picker_status = {
-                                    let picker_state = self.picker_state.lock().unwrap();
-                                    picker_state.status.clone()
-                                };
-                                let (status_text, status_color) = match picker_status {
-                                    PickerStatus::Live => {
-                                        ("●", egui::Color32::from_rgb(50, 255, 100))
-                                    }
-                                    PickerStatus::Loading => ("◌", egui::Color32::YELLOW),
-                                    PickerStatus::Stale => ("◌ stale", egui::Color32::YELLOW),
-                                    PickerStatus::Reconnecting => ("↻", egui::Color32::YELLOW),
-                                    PickerStatus::Error(_) => ("✗", egui::Color32::RED),
-                                };
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(status_text)
-                                                .color(status_color)
-                                                .small(),
-                                        );
-                                    },
-                                );
-                            });
-
-                            ui.separator();
-
-                            ui.horizontal(|ui| {
-                                ui.add_sized(
-                                    [170.0, 16.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("Symbol")
-                                            .color(egui::Color32::GRAY)
-                                            .small(),
-                                    ),
-                                );
-                                ui.add_sized(
-                                    [95.0, 16.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("Last")
-                                            .color(egui::Color32::GRAY)
-                                            .small(),
-                                    ),
-                                );
-                                ui.add_sized(
-                                    [70.0, 16.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("24h %")
-                                            .color(egui::Color32::GRAY)
-                                            .small(),
-                                    ),
-                                );
-                                ui.add_sized(
-                                    [90.0, 16.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("Volume")
-                                            .color(egui::Color32::GRAY)
-                                            .small(),
-                                    ),
-                                );
-                            });
-
-                            let mut clicked_symbol: Option<String> = None;
-                            let picker_venue = self.picker_venue;
-                            egui::ScrollArea::vertical()
-                                .max_height(400.0)
-                                .show(ui, |ui| {
-                                    for (idx, row) in self.picker_filtered.iter().enumerate() {
-                                        let is_selected = idx == self.picker_selected_idx;
-                                        let bg = if is_selected {
-                                            egui::Color32::from_rgb(40, 50, 70)
-                                        } else {
-                                            egui::Color32::TRANSPARENT
-                                        };
-
-                                        let price_text = if row.last_price > 0.0 {
-                                            if row.last_price >= 1000.0 {
-                                                format!("{:.2}", row.last_price)
-                                            } else {
-                                                format!("{:.4}", row.last_price)
-                                            }
-                                        } else {
-                                            "—".to_string()
-                                        };
-                                        let sign = if row.change_pct > 0.0 { "+" } else { "" };
-                                        let change_color = if row.change_pct > 0.0 {
-                                            BID_COLOR
-                                        } else if row.change_pct < 0.0 {
-                                            ASK_COLOR
-                                        } else {
-                                            egui::Color32::GRAY
-                                        };
-
-                                        let row_response = egui::Frame::NONE
-                                            .fill(bg)
-                                            .inner_margin(egui::Margin::symmetric(4, 2))
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    venue_badge::venue_badge(
-                                                        ui,
-                                                        picker_venue,
-                                                        14.0,
-                                                    );
-                                                    ui.add_sized(
-                                                        [150.0, 18.0],
-                                                        egui::Label::new(
-                                                            egui::RichText::new(format!(
-                                                                "{} ({})",
-                                                                row.symbol, row.base_asset
-                                                            ))
-                                                            .color(egui::Color32::WHITE)
-                                                            .monospace(),
-                                                        ),
-                                                    );
-                                                    ui.add_sized(
-                                                        [95.0, 18.0],
-                                                        egui::Label::new(
-                                                            egui::RichText::new(price_text)
-                                                                .color(egui::Color32::from_rgb(
-                                                                    200, 200, 200,
-                                                                ))
-                                                                .monospace(),
-                                                        ),
-                                                    );
-                                                    ui.add_sized(
-                                                        [70.0, 18.0],
-                                                        egui::Label::new(
-                                                            egui::RichText::new(format!(
-                                                                "{}{:.2}%",
-                                                                sign, row.change_pct
-                                                            ))
-                                                            .color(change_color)
-                                                            .monospace(),
-                                                        ),
-                                                    );
-                                                    ui.add_sized(
-                                                        [90.0, 18.0],
-                                                        egui::Label::new(
-                                                            egui::RichText::new(format_volume(
-                                                                row.quote_volume,
-                                                            ))
-                                                            .color(egui::Color32::from_rgb(
-                                                                150, 150, 150,
-                                                            ))
-                                                            .monospace(),
-                                                        ),
-                                                    );
-                                                });
-                                            })
-                                            .response
-                                            .interact(egui::Sense::click());
-
-                                        if is_selected {
-                                            row_response.scroll_to_me(Some(egui::Align::Center));
-                                        }
-                                        if row_response.hovered() {
-                                            self.picker_selected_idx = idx;
-                                        }
-                                        if row_response.clicked() {
-                                            clicked_symbol = Some(row.symbol.clone());
-                                        }
-                                    }
-                                });
-
-                            if self.picker_filtered.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("No symbols found")
-                                        .color(egui::Color32::GRAY)
-                                        .italics(),
-                                );
-                            }
-
-                            if let Some(symbol) = clicked_symbol {
-                                self.select_symbol_for_reconnect(&symbol);
-                                trigger_reconnect = true;
-                            }
-                        });
-                    });
-                picker_popup_rect = Some(popup_response.response.rect);
-            }
-        }
-
-        if self.picker_open {
+            drop(st);
             let clicked_elsewhere = ctx.input(|i| {
-                if !i.pointer.any_click() {
-                    return false;
-                }
-                let pos = i.pointer.interact_pos().unwrap_or(egui::Pos2::ZERO);
-                let in_input = picker_input_rect.is_some_and(|rect| rect.contains(pos));
-                let in_popup = picker_popup_rect.is_some_and(|rect| rect.contains(pos));
-                !in_input && !in_popup
+                i.pointer.any_click()
+                    && i.pointer.interact_pos().is_some_and(|pos| {
+                        !picker_input_rect.is_some_and(|r| r.contains(pos))
+                            && !popup_rect.is_some_and(|r| r.contains(pos))
+                    })
             });
-            if clicked_elsewhere {
-                self.picker_open = false;
+            match action {
+                picker::Action::Pick(id) => pick = Some(id),
+                picker::Action::Venue(v) => {
+                    self.set_picker_venue(v);
+                    ctx.memory_mut(|m| m.request_focus(egui::Id::unique("market_search")));
+                }
+                picker::Action::Close => {
+                    self.picker.open = false;
+                    self.picker.query.clear();
+                    ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("market_search")));
+                }
+                picker::Action::None if clicked_elsewhere => {
+                    self.picker.open = false;
+                    self.picker.query.clear();
+                }
+                picker::Action::None => {}
             }
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        if trigger_reconnect {
-            self.reconnect();
+        if let Some(id) = pick {
+            ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("market_search")));
+            self.open_market(id);
             return;
         }
 
@@ -1477,6 +1143,10 @@ impl eframe::App for OrderBookApp {
             ui.add_space(3.0);
             if self.stats_bar.show(ui, &state) {
                 ui.ctx().request_repaint();
+            }
+            if self.markets.primary().venue == Venue::Combined {
+                ui.add_space(2.0);
+                sources_strip::show(ui, &state);
             }
             ui.add_space(3.0);
         });

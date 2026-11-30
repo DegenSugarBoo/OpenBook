@@ -32,7 +32,7 @@ const OFI_MAX_EVENTS: usize = 4096;
 const LATENCY_SAMPLES: usize = 200;
 /// No depth event for longer than this (exchange-estimated) means stale.
 pub const STALE_AFTER_MS: i64 = 2_000;
-const SNAPSHOT_SWEEPS_MAX: usize = 256;
+const SNAPSHOT_SWEEPS_MAX: usize = 3_000;
 const OFFSET_SAMPLES: usize = 8;
 
 /// Top-of-book statistics. Prices in quote units, qty in base units.
@@ -182,7 +182,8 @@ pub struct MetricsSnapshot {
     pub sweep_agg: SweepAgg,
     /// CVD series, 250 ms spacing, last 180 s, oldest first.
     pub cvd_series: Arc<Vec<CvdPoint>>,
-    /// Most recent sweeps (<= 256) inside the 180 s window, oldest first.
+    /// Sweeps from the last `SWEEP_HISTORY_MS`, oldest first, at most
+    /// `SNAPSHOT_SWEEPS_MAX` (the oldest Normal ones go first).
     pub sweeps: Arc<Vec<SweepSample>>,
     /// Recent liquidations (<= 256, last 5 min), oldest first.
     pub liquidations: Arc<Vec<LiqEvent>>,
@@ -731,20 +732,10 @@ impl MetricsEngine {
             .filter(|c| c.key == key)
             .cloned();
         let series = cached.unwrap_or_else(|| {
-            let sweep_cut = self.latest_ts.saturating_sub(crate::micro::SWEEP_WINDOW_MS);
-            let samples = self.sweeps.samples();
-            let skip = samples.len().saturating_sub(SNAPSHOT_SWEEPS_MAX);
             let fresh = SeriesCache {
                 key,
                 cvd: Arc::new(self.cvd_series.iter().copied().collect()),
-                sweeps: Arc::new(
-                    samples
-                        .iter()
-                        .skip(skip)
-                        .filter(|s| s.ts_ms >= sweep_cut)
-                        .copied()
-                        .collect(),
-                ),
+                sweeps: Arc::new(thin_sweeps(self.sweeps.history(), SNAPSHOT_SWEEPS_MAX)),
                 liquidations: Arc::new(self.liq_recent.iter().copied().collect()),
             };
             *self.series_cache.borrow_mut() = Some(fresh.clone());
@@ -768,6 +759,35 @@ impl MetricsEngine {
             series_epoch: self.series_epoch.wrapping_add(self.sweeps.epoch),
         }
     }
+}
+
+/// At most `max` sweeps, oldest first. When there are more, the oldest Normal
+/// sweeps are dropped first, so the notable ones keep the longest history.
+pub fn thin_sweeps(
+    history: &std::collections::VecDeque<crate::micro::SweepSample>,
+    max: usize,
+) -> Vec<crate::micro::SweepSample> {
+    use crate::micro::SweepRegime;
+    let excess = history.len().saturating_sub(max);
+    if excess == 0 {
+        return history.iter().copied().collect();
+    }
+    let mut drop_normal = excess;
+    let mut out: Vec<_> = history
+        .iter()
+        .filter(|s| {
+            if drop_normal > 0 && s.regime == SweepRegime::Normal {
+                drop_normal -= 1;
+                false
+            } else {
+                true
+            }
+        })
+        .copied()
+        .collect();
+    let extra = out.len().saturating_sub(max);
+    out.drain(..extra);
+    out
 }
 
 #[cfg(test)]

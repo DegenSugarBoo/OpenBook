@@ -56,10 +56,14 @@ It needs no GPU shaders or web stack. The whole UI is [egui](https://github.com/
   - The UI is woken by data, not by polling.
 - **Workspace**
   - Dockable panes (`egui_tiles`) and layout profiles.
-  - Symbol picker per venue, with venue badges and live 24 h tickers.
+  - **Market picker**: venue tabs (Tab / Shift+Tab), fuzzy search with the match highlighted, recent markets, and a virtualised list of every market.
+    - Lookbacks of 5m, 15m, 1h, 4h and 24h for the change and volume columns, plus Top gainers / Top losers / Most active and sortable headers.
+    - Under 24 h, change comes from minute samples recorded locally from the ticker feeds (every venue's catalog runs from launch), so a window shows "~" until it is fully covered. Volume under 24 h is estimated from the rolling 24 h figure.
+    - Each row has a sparkline of the lookback; combined rows show the venues they sum.
   - **Several markets at once**: pin any pane to a market from the `Markets ▾` menu and it stays there while the rest follow the picker. `OPENBOOK_MARKETS=btcusdt,ALL:BTC,HL:xyz:TSLA` opens a list at startup (no prefix means Binance USD-M).
 - **Combined book** (`ALL` in the venue menu)
   - `BTC` sums the BTC perps on Binance, Bybit and Hyperliquid; `BTC+SPOT` adds the spot books. Books are bucketed onto the coarsest venue tick and summed, and trades, liquidations and open interest are merged.
+  - A strip under the stats lists the venue markets in the book, each with its feed state, share of depth near mid and price basis.
   - Cumulative and segregated at once: the heatmap shows total liquidity, while the ladder bars and the book profile are split by venue colour. Hovering a ladder row gives each venue's size and share.
   - Venues can disagree on price by a few bps; the ladder then reads "crossed" in amber instead of hiding the gap.
   - Hyperliquid streams 20 levels a side and has no server-time endpoint, so its depth is shallow and latency reads N/A.

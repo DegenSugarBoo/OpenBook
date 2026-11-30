@@ -649,6 +649,10 @@ pub struct SharedState {
 pub struct SourceBook {
     pub id: crate::market::MarketId,
     pub live: bool,
+    /// The venue feed's own status line ("Live", "symbol not found", …).
+    pub status: String,
+    /// Mid of the venue's unbucketed book (0 when it has none).
+    pub mid: f64,
     pub bids: Arc<Vec<(f64, f64)>>,
     pub asks: Arc<Vec<(f64, f64)>>,
 }
@@ -706,6 +710,136 @@ pub struct LiveTicker {
     pub change_pct_24h: f64,
     pub quote_volume_24h: f64,
     pub event_time_ms: u64,
+    /// Samples recorded locally, for lookbacks shorter than 24 h.
+    pub history: PriceHistory,
+}
+
+impl LiveTicker {
+    /// Stores the latest values and records a history sample.
+    pub fn update(&mut self, ts_ms: u64, last: f64, open_24h: f64, quote_volume_24h: f64) {
+        self.last_price = last;
+        self.open_24h = open_24h;
+        self.change_pct_24h = if open_24h > 0.0 {
+            (last - open_24h) / open_24h * 100.0
+        } else {
+            0.0
+        };
+        self.quote_volume_24h = quote_volume_24h;
+        self.event_time_ms = ts_ms;
+        self.history.record(ts_ms, last, quote_volume_24h);
+    }
+
+    /// Price change in percent over `window_ms`, and how much of the window
+    /// the local history covers (1.0 = all of it). 24 h comes from the exchange.
+    pub fn change_over(&self, window_ms: u64) -> (f64, f32) {
+        if window_ms >= DAY_MS {
+            return (self.change_pct_24h, 1.0);
+        }
+        match self.history.since(self.event_time_ms, window_ms) {
+            Some((s, cover)) if s.price > 0.0 => {
+                ((self.last_price / s.price as f64 - 1.0) * 100.0, cover)
+            }
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// Quote volume over `window_ms`, and the window coverage. Below 24 h it is
+    /// an estimate: the rise in rolling 24 h volume plus the share that rolled
+    /// off, taken as the 24 h average.
+    pub fn volume_over(&self, window_ms: u64) -> (f64, f32) {
+        if window_ms >= DAY_MS {
+            return (self.quote_volume_24h, 1.0);
+        }
+        match self.history.since(self.event_time_ms, window_ms) {
+            Some((s, cover)) => {
+                let span = self.event_time_ms.saturating_sub(s.ts_ms) as f64;
+                let rolled_off = s.vol24 * span / DAY_MS as f64;
+                (
+                    (self.quote_volume_24h - s.vol24 + rolled_off).max(0.0),
+                    cover,
+                )
+            }
+            None => (0.0, 0.0),
+        }
+    }
+}
+
+pub const DAY_MS: u64 = 86_400_000;
+const FINE_STEP_MS: u64 = 60_000;
+const FINE_KEEP_MS: u64 = 3_600_000 + 2 * FINE_STEP_MS;
+const COARSE_STEP_MS: u64 = 300_000;
+const COARSE_KEEP_MS: u64 = 4 * 3_600_000 + 2 * COARSE_STEP_MS;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TickerSample {
+    pub ts_ms: u64,
+    pub price: f32,
+    pub vol24: f64,
+}
+
+/// Minute samples for the last hour and five-minute samples for four hours:
+/// about a hundred samples a symbol whatever the feed rate.
+#[derive(Clone, Debug, Default)]
+pub struct PriceHistory {
+    fine: VecDeque<TickerSample>,
+    coarse: VecDeque<TickerSample>,
+}
+
+impl PriceHistory {
+    pub fn record(&mut self, ts_ms: u64, price: f64, vol24: f64) {
+        if ts_ms == 0 || price <= 0.0 {
+            return;
+        }
+        let s = TickerSample {
+            ts_ms,
+            price: price as f32,
+            vol24,
+        };
+        for (q, step, keep) in [
+            (&mut self.fine, FINE_STEP_MS, FINE_KEEP_MS),
+            (&mut self.coarse, COARSE_STEP_MS, COARSE_KEEP_MS),
+        ] {
+            if q.back().is_none_or(|b| ts_ms >= b.ts_ms + step) {
+                q.push_back(s);
+            }
+            while q.front().is_some_and(|f| f.ts_ms + keep < ts_ms) {
+                q.pop_front();
+            }
+        }
+    }
+
+    /// The oldest sample inside `window_ms` before `now_ms`, with the share of
+    /// the window it covers.
+    pub fn since(&self, now_ms: u64, window_ms: u64) -> Option<(TickerSample, f32)> {
+        let q = if window_ms <= FINE_KEEP_MS - 2 * FINE_STEP_MS {
+            &self.fine
+        } else {
+            &self.coarse
+        };
+        let from = now_ms.saturating_sub(window_ms);
+        let s = *q.iter().find(|s| s.ts_ms >= from)?;
+        let cover = (now_ms.saturating_sub(s.ts_ms) as f32 / window_ms as f32).min(1.0);
+        (cover > 0.0).then_some((s, cover))
+    }
+
+    pub fn len(&self) -> usize {
+        self.fine.len() + self.coarse.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fine.is_empty() && self.coarse.is_empty()
+    }
+
+    /// Samples inside `window_ms` before `now_ms`, oldest first.
+    pub fn points(&self, now_ms: u64, window_ms: u64) -> impl Iterator<Item = &TickerSample> {
+        let q = if window_ms <= FINE_KEEP_MS - 2 * FINE_STEP_MS {
+            &self.fine
+        } else {
+            &self.coarse
+        };
+        let from = now_ms.saturating_sub(window_ms);
+        q.iter().filter(move |s| s.ts_ms >= from)
+    }
 }
 
 /// Status of the picker data feed.

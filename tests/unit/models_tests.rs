@@ -1,5 +1,5 @@
 use super::{
-    DepthColumnHistory, DepthSlice, MarketImpact, OrderBook, Trade, TradeHistory,
+    DepthColumnHistory, DepthSlice, LiveTicker, MarketImpact, OrderBook, Trade, TradeHistory,
     HISTORY_MAX_AGE_MS,
 };
 use ordered_float::OrderedFloat;
@@ -469,4 +469,31 @@ fn trade_history_uses_received_at_for_retention() {
         history.trades.front().map(|trade| trade.received_at_ms),
         Some(350_000)
     );
+}
+
+#[test]
+fn ticker_lookbacks_use_recorded_history() {
+    let mut t = LiveTicker::default();
+    let t0 = 1_000_000_000;
+    // One sample a second for two hours: price +1 every minute, volume +60/min.
+    for i in 0..=7200u64 {
+        let ts = t0 + i * 1000;
+        t.update(ts, 100.0 + (i / 60) as f64, 100.0, 1_000_000.0 + i as f64);
+    }
+    // ~110 minute samples + ~26 five-minute samples, never one per update.
+    assert!(t.history.len() < 120, "history len {}", t.history.len());
+    let (chg, cover) = t.change_over(3_600_000);
+    assert!((cover - 1.0).abs() < 0.02, "cover {cover}");
+    // 220 now against 160 an hour ago.
+    assert!(
+        (chg - (220.0 / 160.0 - 1.0) * 100.0).abs() < 1.5,
+        "chg {chg}"
+    );
+    // Only two hours recorded: a 4 h window is about half covered.
+    let (_, cover4) = t.change_over(4 * 3_600_000);
+    assert!((0.45..0.55).contains(&cover4), "cover4 {cover4}");
+    // 24 h comes straight from the exchange fields.
+    assert_eq!(t.change_over(86_400_000).1, 1.0);
+    let (v, _) = t.volume_over(3_600_000);
+    assert!(v > 3_600.0, "1h volume estimate {v}");
 }

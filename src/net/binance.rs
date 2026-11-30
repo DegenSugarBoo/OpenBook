@@ -287,6 +287,7 @@ pub struct TickerRow {
     pub event_time_ms: u64,
 }
 
+#[cfg(test)]
 impl TickerRow {
     pub fn change_pct_24h(&self) -> f64 {
         if self.open_24h > 0.0 {
