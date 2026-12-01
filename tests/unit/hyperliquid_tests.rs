@@ -102,3 +102,46 @@ fn duplicate_and_stale_snapshots_are_ignored() {
 fn subscribes_to_bbo() {
     assert!(subscribe_msgs("BTC").iter().any(|m| m.contains("\"bbo\"")));
 }
+
+#[test]
+fn first_snapshot_opens_on_a_newer_buffered_bbo() {
+    let mut b = HlBook::new();
+    let mut out = Vec::new();
+    // Not live yet: the bbo is buffered.
+    b.on_event(
+        HlEvent::Bbo {
+            ts_ms: 20,
+            bid: Some((101.0, 1.0)),
+            ask: Some((102.0, 1.0)),
+        },
+        &mut out,
+    );
+    b.on_event(
+        book(
+            10,
+            &[(99.0, 2.0), (98.0, 1.0)],
+            &[(100.0, 2.0), (103.0, 1.0)],
+        ),
+        &mut out,
+    );
+    assert_eq!(top(&b), (101.0, 102.0));
+    let FeedEvent::BookSnapshot { bids, asks } = &out[0] else {
+        panic!("expected a snapshot")
+    };
+    let best = |l: &[Level], ask: bool| {
+        l.iter()
+            .map(|&(p, _)| p)
+            .fold(if ask { f64::MAX } else { f64::MIN }, |a, p| {
+                if ask {
+                    a.min(p)
+                } else {
+                    a.max(p)
+                }
+            })
+    };
+    assert_eq!((best(bids, false), best(asks, true)), (101.0, 102.0));
+    assert!(
+        !asks.iter().any(|&(p, _)| p == 100.0),
+        "crossed ask removed"
+    );
+}

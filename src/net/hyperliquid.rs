@@ -388,6 +388,19 @@ impl HlBook {
                     self.live = true;
                     self.bids = bids.iter().map(|&(p, q)| (OrderedFloat(p), q)).collect();
                     self.asks = asks.iter().map(|&(p, q)| (OrderedFloat(p), q)).collect();
+                    // A `bbo` buffered before going live may be newer than
+                    // this snapshot: open on it, not on the older top.
+                    let newer = self.last_bbo.filter(|&(t, _, _)| t > ts_ms);
+                    let (bids, asks) = match newer {
+                        Some((_, b, a)) => {
+                            self.apply_bbo(b, a);
+                            (
+                                self.bids.iter().map(|(p, q)| (p.0, *q)).collect(),
+                                self.asks.iter().map(|(p, q)| (p.0, *q)).collect(),
+                            )
+                        }
+                        None => (bids, asks),
+                    };
                     out.push(FeedEvent::BookSnapshot { bids, asks });
                     out.push(FeedEvent::Status(ConnState::Live, "Live".into()));
                     return;
