@@ -209,6 +209,15 @@ fn sweep_without_book_is_dropped() {
     assert!(e.samples().is_empty());
 }
 
+#[test]
+fn sweep_with_only_a_later_book_is_unclassified() {
+    // The only book is from after the trade: it can't say what was resting.
+    let pre = make_book(&[(100.0, 10.0)], &[(100.1, 50.0)]);
+    let e = run_sweep(&pre, &[make_trade(990, 100.1, 1.0, true)], &pre, 1_020);
+    assert_eq!(e.dropped, 1);
+    assert!(e.samples().is_empty());
+}
+
 fn win_sample(ts: u64, fill: f64, pulled: f64, regime: SweepRegime) -> SweepSample {
     SweepSample {
         ts_ms: ts,

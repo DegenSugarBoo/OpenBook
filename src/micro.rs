@@ -393,13 +393,9 @@ impl SweepEngine {
         });
         if !joins {
             self.close_open();
-            let Some(snap) = self
-                .ring
-                .iter()
-                .rev()
-                .find(|s| s.ts < ts)
-                .or_else(|| self.ring.front())
-            else {
+            // Only a book seen strictly before the first trade can say what
+            // was resting; without one the burst stays unclassified.
+            let Some(snap) = self.ring.iter().rev().find(|s| s.ts < ts) else {
                 self.dropped += 1;
                 return;
             };
