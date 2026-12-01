@@ -105,3 +105,105 @@ fn combines_books_on_the_coarsest_tick_and_keeps_each_share() {
     }
     assert_eq!(st.trade_history.trades.len(), 1, "not forwarded twice");
 }
+
+fn mark(price: f64, ts_ms: u64) -> FeedEvent {
+    FeedEvent::Mark(crate::models::MarkInfo {
+        mark_price: price,
+        ts_ms,
+        ..Default::default()
+    })
+}
+
+fn pair(a: &Arc<Mutex<SharedState>>, b: &Arc<Mutex<SharedState>>) -> Combiner {
+    Combiner::new(
+        MarketId::new(Venue::Combined, "X"),
+        vec![
+            (MarketId::new(Venue::BinanceUsdm, "XUSDT"), Arc::clone(a)),
+            (MarketId::new(Venue::Hyperliquid, "X"), Arc::clone(b)),
+        ],
+    )
+}
+
+#[test]
+fn mark_comes_from_a_live_venue() {
+    let a = source(1.0, &[(99.0, 1.0)], &[(101.0, 1.0)]);
+    let b = source(1.0, &[(99.0, 1.0)], &[(101.0, 1.0)]);
+    a.lock().unwrap().apply(mark(100.0, 1));
+    let mut c = pair(&a, &b);
+    let mut st = SharedState::new();
+    let mut out = Vec::new();
+    for _ in 0..2 {
+        c.step(&mut out);
+    }
+    for ev in out.drain(..) {
+        st.apply(ev);
+    }
+    assert_eq!(st.mark.mark_price, 100.0);
+
+    a.lock().unwrap().apply(FeedEvent::Status(
+        ConnState::Reconnecting {
+            attempt: 1,
+            retry_at_ms: 0,
+        },
+        "gone".into(),
+    ));
+    b.lock().unwrap().apply(mark(110.0, 2));
+    c.step(&mut out);
+    for ev in out.drain(..) {
+        st.apply(ev);
+    }
+    assert_eq!(st.mark.mark_price, 110.0, "dead venue's mark not used");
+}
+
+#[test]
+fn open_interest_is_sampled_without_a_mark() {
+    let a = source(1.0, &[(99.0, 1.0)], &[(101.0, 1.0)]);
+    let b = source(1.0, &[(99.0, 1.0)], &[(101.0, 1.0)]);
+    a.lock().unwrap().oi.oi_qty = 5.0;
+    let mut c = pair(&a, &b);
+    let mut out = Vec::new();
+    for _ in 0..2 {
+        c.step(&mut out);
+    }
+    assert!(out
+        .iter()
+        .any(|e| matches!(e, FeedEvent::OpenInterest { base_qty, .. } if *base_qty == 5.0)));
+}
+
+#[test]
+fn trades_survive_a_tick_change() {
+    let a = source(0.1, &[(99.0, 1.0)], &[(101.0, 1.0)]);
+    let b = Arc::new(Mutex::new(SharedState::new()));
+    let mut c = pair(&a, &b);
+    let mut st = SharedState::new();
+    let mut out = Vec::new();
+    c.step(&mut out); // learns 0.1 from the first venue
+    c.step(&mut out);
+    // The second venue connects with a coarser tick in the same pass as a trade.
+    b.lock().unwrap().apply(FeedEvent::Instrument(Instrument {
+        id: MarketId::new(Venue::Hyperliquid, "X"),
+        base: "X".into(),
+        quote: "USD".into(),
+        kind: InstrumentKind::LinearPerp,
+        tick_size: 1.0,
+        price_decimals: 0,
+        lot_size: 0.0,
+        contract_size: 1.0,
+    }));
+    a.lock().unwrap().apply(FeedEvent::Trade(Trade {
+        timestamp_ms: 5,
+        received_at_ms: crate::net::http::now_ms(),
+        price: 100.0,
+        quantity: 2.0,
+        is_buy: true,
+        first_id: 0,
+        last_id: 0,
+    }));
+    c.step(&mut out); // tick change pass
+    c.step(&mut out);
+    for ev in out.drain(..) {
+        st.apply(ev);
+    }
+    assert_eq!(st.tick_size, 1.0);
+    assert_eq!(st.trade_history.trades.len(), 1, "forwarded exactly once");
+}

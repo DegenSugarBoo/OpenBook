@@ -250,6 +250,22 @@ impl Combiner {
         }
     }
 
+    /// New trades (time-ordered across venues) and liquidations.
+    fn forward_flow(reads: &[Read], out: &mut Vec<FeedEvent>) {
+        let mut trades: Vec<_> = reads
+            .iter()
+            .flat_map(|r| r.trades.iter().cloned())
+            .collect();
+        trades.sort_by_key(|t| t.timestamp_ms);
+        out.extend(trades.into_iter().map(FeedEvent::Trade));
+        out.extend(
+            reads
+                .iter()
+                .flat_map(|r| r.liqs.iter().cloned())
+                .map(FeedEvent::Liquidation),
+        );
+    }
+
     /// One pass: read every source and emit the combined events.
     pub fn step(&mut self, out: &mut Vec<FeedEvent>) -> Vec<SourceBook> {
         let tick = self.tick;
@@ -276,21 +292,23 @@ impl Combiner {
                 contract_size: 1.0,
             }));
             // Books were bucketed on the old tick; take them again next pass,
-            // but publish who is connected so the UI can list the venues.
+            // but publish who is connected so the UI can list the venues. The
+            // trades read this pass are already consumed: forward them now.
+            Self::forward_flow(&reads, out);
             return source_books(&self.sources, &reads, false);
         }
 
         let n_live = reads.iter().filter(|r| r.live).count();
         let books = source_books(&self.sources, &reads, true);
+        let offset = reads
+            .iter()
+            .find(|r| r.live)
+            .map(|r| r.clock_offset)
+            .unwrap_or(0);
+        let event_ms = (now_ms() as i64 - offset).max(0) as u64;
         if self.tick > 0.0 && n_live > 0 {
             let bids = sum_side(reads.iter().map(|r| r.bids.as_slice()), self.tick);
             let asks = sum_side(reads.iter().map(|r| r.asks.as_slice()), self.tick);
-            let offset = reads
-                .iter()
-                .find(|r| r.live)
-                .map(|r| r.clock_offset)
-                .unwrap_or(0);
-            let event_ms = (now_ms() as i64 - offset).max(0) as u64;
             if !self.live {
                 self.live = true;
                 let to_vec = |m: &HashMap<i64, f64>| -> Vec<Level> {
@@ -314,30 +332,21 @@ impl Combiner {
                 }
             }
         }
-        let mut trades: Vec<_> = reads
-            .iter()
-            .flat_map(|r| r.trades.iter().cloned())
-            .collect();
-        trades.sort_by_key(|t| t.timestamp_ms);
-        out.extend(trades.into_iter().map(FeedEvent::Trade));
-        out.extend(
-            reads
-                .iter()
-                .flat_map(|r| r.liqs.iter().cloned())
-                .map(FeedEvent::Liquidation),
-        );
-        if let Some(m) = reads.iter().find_map(|r| r.mark.clone()) {
-            let ts = m.ts_ms;
-            let mark = m.mark_price;
+        Self::forward_flow(&reads, out);
+        // Reference mark: the first live venue that has one, so a venue that
+        // dropped can't freeze it at its last value.
+        if let Some(m) = reads.iter().filter(|r| r.live).find_map(|r| r.mark.clone()) {
             out.push(FeedEvent::Mark(m));
-            let oi: f64 = reads.iter().map(|r| r.oi_qty).sum();
-            if oi > 0.0 && mark > 0.0 && ts >= self.last_oi_ms + 10_000 {
-                self.last_oi_ms = ts;
-                out.push(FeedEvent::OpenInterest {
-                    ts_ms: ts,
-                    base_qty: oi,
-                });
-            }
+        }
+        // Open interest is sampled on the exchange clock, not on the mark's
+        // timestamp, so a stale mark can't stall its history.
+        let oi: f64 = reads.iter().map(|r| r.oi_qty).sum();
+        if n_live > 0 && oi > 0.0 && event_ms >= self.last_oi_ms + 10_000 {
+            self.last_oi_ms = event_ms;
+            out.push(FeedEvent::OpenInterest {
+                ts_ms: event_ms,
+                base_qty: oi,
+            });
         }
         let status = if n_live > 0 && self.live {
             (
